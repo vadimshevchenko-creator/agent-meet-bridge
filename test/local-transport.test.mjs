@@ -2,6 +2,189 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import * as handControls from "../src/browser-meet-transport.mjs";
+
+test("chat labels match EN RU UK with shortcuts and reject unrelated controls", () => {
+  assert.equal(typeof handControls.chatControlKindFromLabel, "function");
+  for (const label of ["Chat", "Chat with everyone", "Чат з усіма", "Чат со всеми", "Чат"]) {
+    assert.equal(handControls.chatControlKindFromLabel(`${label} (Ctrl + Alt + c)`), "open");
+  }
+  for (const label of ["Send a message", "Надіслати повідомлення", "Отправить сообщение"]) assert.equal(handControls.chatControlKindFromLabel(label), "input");
+  for (const label of ["Send", "Надіслати", "Отправить"]) assert.equal(handControls.chatControlKindFromLabel(label), "send");
+  for (const label of ["Close chat", "Chat settings", "Don't send", ""]) assert.equal(handControls.chatControlKindFromLabel(label), null);
+});
+
+test("chat splitting preserves content and prefers sentences then words", () => {
+  assert.equal(typeof handControls.splitChatMessage, "function");
+  assert.deepEqual(handControls.splitChatMessage("First sentence. Second sentence. Third.", 30), ["First sentence.", "Second sentence. Third."]);
+  assert.deepEqual(handControls.splitChatMessage("one two three four", 9), ["one two", "three", "four"]);
+  assert.deepEqual(handControls.splitChatMessage("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+  assert.deepEqual(handControls.splitChatMessage("abcd.", 4), ["abcd", "."]);
+  assert.deepEqual(handControls.splitChatMessage("  "), []);
+});
+
+function chatPage({ disabled = false, closed = false, enterFails = false, unlabelled = false, notice = "", onFill, onPost } = {}) {
+  let opened = false;
+  let draft = "";
+  const sent = [];
+  const input = {
+    isVisible: async () => opened, evaluate: async () => [unlabelled ? "" : "Надіслати повідомлення"],
+    isEnabled: async () => !disabled, isEditable: async () => !disabled,
+    fill: async text => { draft = text; await onFill?.(); await new Promise(resolve => setImmediate(resolve)); },
+    press: async () => { if (enterFails) throw new Error("disconnected"); sent.push(draft); await onPost?.(); },
+  };
+  const opener = { isVisible: async () => true, evaluate: async () => ["Чат з усіма (Ctrl + Alt + c)"], isEnabled: async () => true,
+    getAttribute: async () => String(opened), click: async () => { opened = !opened; } };
+  const list = values => ({ count: async () => values.length, nth: i => values[i], filter: () => ({ locator: () => list(unlabelled && opened ? [input] : []) }) });
+  return { sent, isClosed: () => closed, getByText: regex => list(regex.test(notice) ? [{}] : []), waitForTimeout: async () => {},
+    locator: selector => list(selector.startsWith("button") ? [opener] : selector.startsWith('textarea') ? [input] : []),
+  };
+}
+
+test("chat sends serialize, split, and keep the existing panel open, including fallback editor", async () => {
+  for (const unlabelled of [false, true]) {
+    const transport = new handControls.BrowserMeetTransport({ profileDir: "." });
+    transport.page = chatPage({ unlabelled });
+    assert.deepEqual(await Promise.all([transport.sendChatMessage("x".repeat(501)), transport.sendChatMessage("second")]), [true, true]);
+    assert.deepEqual(transport.page.sent, ["x".repeat(500), "x", "second"]);
+  }
+});
+
+test("ordinary meeting text cannot disable an editable chat composer", async () => {
+  const transport = new handControls.BrowserMeetTransport({ profileDir: ".", logger: { warn() {} } });
+  transport.page = chatPage({ notice: "Can someone explain why chat was disabled yesterday?" });
+  assert.equal(await transport.sendChatMessage("hello"), true);
+  assert.equal(await transport.sendChatMessage("retry"), true);
+  assert.deepEqual(transport.page.sent, ["hello", "retry"]);
+  assert.equal(transport.chatDisabled, false);
+});
+
+test("chat rechecks host restrictions and logs each availability transition once", async () => {
+  const logs = [];
+  const transport = new handControls.BrowserMeetTransport({ profileDir: ".", logger: { warn: text => logs.push(text), info: text => logs.push(text) } });
+  transport.page = chatPage({ disabled: true });
+  assert.equal(await transport.sendChatMessage("blocked"), false);
+  assert.equal(await transport.sendChatMessage("still blocked"), false);
+  transport.page = chatPage();
+  assert.equal(await transport.sendChatMessage("enabled again"), true);
+  assert.equal(await transport.sendChatMessage("still enabled"), true);
+  transport.page = chatPage({ disabled: true });
+  assert.equal(await transport.sendChatMessage("blocked again"), false);
+  assert.equal(logs.length, 3);
+});
+
+test("aborted chat is dropped on dequeue and uncancelled mirror still posts", async () => {
+  const transport = new handControls.BrowserMeetTransport({ profileDir: "." });
+  transport.page = chatPage();
+  let unblock;
+  transport.chatQueue = new Promise(resolve => { unblock = resolve; });
+  const controller = new AbortController();
+  const stopped = transport.sendChatMessage("cancel this", { signal: controller.signal });
+  const mirror = transport.sendChatMessage("Atlas: Already said …");
+  controller.abort(); unblock();
+  assert.equal(await stopped, false);
+  assert.equal(await mirror, true);
+  assert.deepEqual(transport.page.sent, ["Atlas: Already said …"]);
+});
+
+for (const abortAt of ["fill", "first post"]) test(`chat cancellation at ${abortAt} drops unsent chunks`, async () => {
+  const controller = new AbortController();
+  const transport = new handControls.BrowserMeetTransport({ profileDir: "." });
+  transport.page = chatPage({
+    onFill: abortAt === "fill" ? () => controller.abort() : undefined,
+    onPost: abortAt === "first post" ? () => controller.abort() : undefined,
+  });
+  assert.equal(await transport.sendChatMessage("x".repeat(1001), { signal: controller.signal }), false);
+  assert.deepEqual(transport.page.sent, abortAt === "fill" ? [] : ["x".repeat(500)]);
+});
+
+test("closing transport invalidates queued tool and mirror messages before leaving", async () => {
+  const transport = new handControls.BrowserMeetTransport({ profileDir: "." });
+  const page = transport.page = chatPage();
+  let unblock, finishLowering;
+  transport.chatQueue = new Promise(resolve => { unblock = resolve; });
+  transport.lowerHand = () => new Promise(resolve => { finishLowering = resolve; });
+  const tool = transport.sendChatMessage("tool");
+  const mirror = transport.sendChatMessage("mirror");
+  const closing = transport.close();
+  unblock();
+  try {
+    assert.deepEqual(await Promise.all([tool, mirror]), [false, false]);
+    assert.deepEqual(page.sent, []);
+  } finally { finishLowering(); await closing; }
+});
+
+test("host-disabled chat logs once; ordinary send failures return false and recover", async () => {
+  const logs = [];
+  const transport = new handControls.BrowserMeetTransport({ profileDir: ".", logger: { warn: text => logs.push(text) } });
+  transport.page = chatPage({ disabled: true });
+  assert.equal(await transport.sendChatMessage("hello"), false);
+  assert.equal(await transport.sendChatMessage("again"), false);
+  assert.equal(logs.length, 1); assert.match(logs[0], /chat send failed: chat disabled by host/);
+  const retry = new handControls.BrowserMeetTransport({ profileDir: ".", logger: { warn: text => logs.push(text) } });
+  retry.page = chatPage({ enterFails: true });
+  assert.equal(await retry.sendChatMessage("hello"), false);
+  retry.page = chatPage(); assert.equal(await retry.sendChatMessage("retry"), true);
+  retry.page = chatPage({ closed: true }); assert.equal(await retry.sendChatMessage("closed"), false);
+});
+
+test("chat disabled in an already open panel does not toggle the user's panel closed", async () => {
+  let clicks = 0;
+  const opener = { isVisible: async () => true, evaluate: async () => ["Chat with everyone"], isEnabled: async () => true,
+    getAttribute: async name => name === "aria-expanded" ? "true" : null, click: async () => { clicks += 1; } };
+  const empty = { count: async () => 0, filter: () => ({ locator: () => empty }) };
+  const transport = new handControls.BrowserMeetTransport({ profileDir: ".", logger: { warn() {} } });
+  transport.page = { isClosed: () => false, waitForTimeout: async () => {},
+    locator: selector => selector.startsWith("button") ? { count: async () => 1, nth: () => opener } : empty,
+    getByText: () => ({ count: async () => 1 }),
+  };
+  assert.equal(await transport.sendChatMessage("hello"), false);
+  assert.equal(clicks, 0);
+  assert.equal(transport.chatDisabled, true);
+});
+
+test("Meet playback reports whether audio was delivered to the page", async () => {
+  const transport = new handControls.BrowserMeetTransport({ profileDir: "." });
+  assert.equal(await transport.playAudio(Buffer.alloc(4)), false);
+  transport.page = { isClosed: () => true };
+  assert.equal(await transport.playAudio(Buffer.alloc(4)), false);
+  transport.page = { isClosed: () => false, evaluate: async () => {} };
+  assert.equal(await transport.playAudio(Buffer.alloc(4)), true);
+});
+
+test("hand labels accept localized controls and shortcut suffixes", () => {
+  assert.equal(typeof handControls.handControlStateFromLabel, "function");
+  for (const label of ["Raise hand", "Підняти руку", "Поднять руку"]) assert.equal(handControls.handControlStateFromLabel(`${label} (ctrl + ⌘ + h)`), "raise");
+  for (const label of ["Lower hand", "Опустити руку", "Опустить руку"]) assert.equal(handControls.handControlStateFromLabel(label), "lower");
+  for (const label of ["Raise hands", "Lower hands", "Settings", "Do not raise hand"]) assert.equal(handControls.handControlStateFromLabel(label), null);
+});
+
+test("Meet hand controls serialize idempotent toggles and use shortcut fallback", async () => {
+  const presses = [];
+  const transport = new BrowserMeetTransport({ profileDir: ".", logger: { warn() {} } });
+  transport.page = { isClosed: () => false, locator: () => ({ count: async () => 0 }), keyboard: { press: async (keys) => presses.push(keys) } };
+  await Promise.all([transport.raiseHand(), transport.raiseHand(), transport.lowerHand(), transport.lowerHand()]);
+  assert.deepEqual(presses, ["Control+Meta+h", "Control+Meta+h"]);
+  assert.equal(transport.handRaised, false);
+});
+
+test("Meet hand state follows localized button and failures never escape", async () => {
+  const warnings = [];
+  const transport = new BrowserMeetTransport({ profileDir: ".", logger: { warn: (text) => warnings.push(text) } });
+  let raised = false;
+  let clicks = 0;
+  const button = {
+    isVisible: async () => true,
+    evaluate: async () => [raised ? "Опустити руку" : "Підняти руку"],
+    click: async () => { clicks += 1; raised = !raised; },
+  };
+  transport.page = { isClosed: () => false, locator: () => ({ count: async () => 1, nth: () => button }) };
+  await transport.raiseHand(); await transport.raiseHand(); await transport.lowerHand();
+  assert.equal(clicks, 2); assert.equal(raised, false);
+  button.evaluate = async () => { throw new Error("page unavailable"); };
+  await assert.doesNotReject(transport.raiseHand());
+  assert.match(warnings[0], /^\[meet\] raise hand failed: page unavailable/);
+});
 import {
   AUDIO_BRIDGE_SCRIPT,
   AUDIO_SAMPLE_RATE,

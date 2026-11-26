@@ -1,7 +1,31 @@
 import WebSocket from "ws";
-import { createAskAgentTool, isDismissal, isFollowupCue, utteranceAddressesAgent } from "./policy.mjs";
+import { addressedCommandKind, createAskAgentTool, createSearchCodeTool, createSendChatTool, createStaySilentTool, isDismissal, isFollowupCue, parseNameAliases, utteranceAddressesAgent } from "./policy.mjs";
 
 const OPEN = WebSocket.OPEN;
+
+const SILENCE_MARKERS = [
+  "silence", "тишина", "молчу", "мовчу", "мовчання", "молчание", "stay silent", "staying silent",
+  "i'll stay silent", "i will stay silent", "i'll remain silent", "remaining silent", "no response",
+];
+const SPEECH_GATE_TIMEOUT_MS = 1500;
+
+function silenceTextState(text, { final = false } = {}) {
+  const normalized = String(text).toLowerCase().replace(/[’‘]/gu, "'")
+    .replace(/^[\s*…\[\](){}"'“”«»]+/u, "").replace(/[^\S\n]+/gu, " ");
+  const words = normalized.replace(/[\s\p{P}]+$/gu, "");
+  if (SILENCE_MARKERS.includes(words)) return final ? "silence" : "pending";
+  // Preserve sentence boundaries: "Silence. Actually…" is a confused silent
+  // response, whereas "Silence is expected…" is an ordinary spoken answer.
+  for (const marker of SILENCE_MARKERS) {
+    if (!normalized.startsWith(marker)) continue;
+    const rest = normalized.slice(marker.length).replace(/^[\])}"'“”«»*]+/u, "");
+    if (/^[.!?…\n]+\s*\S/u.test(rest)) return "silence";
+  }
+  // An exact marker or a split word/phrase remains ambiguous until more text,
+  // transcript completion, response completion, or the hard deadline.
+  if (!words || SILENCE_MARKERS.some(marker => marker.startsWith(words))) return final ? "speech" : "pending";
+  return "speech";
+}
 
 function transcriptText(event) {
   return String(
@@ -69,7 +93,7 @@ export const REALTIME_PROVIDERS = Object.freeze({
               prefix_padding_ms: 350,
               silence_duration_ms: 650,
               create_response: true,
-              interrupt_response: true,
+              interrupt_response: false,
             },
           },
           output: {
@@ -112,6 +136,8 @@ export const REALTIME_PROVIDERS = Object.freeze({
           threshold: 0.78,
           prefix_padding_ms: 350,
           silence_duration_ms: 750,
+          create_response: true,
+          interrupt_response: false,
         },
         audio: {
           input: {
@@ -146,12 +172,18 @@ export class RealtimeVoiceRuntime {
     reasoningEffort,
     instructions,
     agentName,
+    agentNameAliases = parseNameAliases(),
     mode,
     harnessEnabled = false,
     onAudio,
     onBargeIn,
+    onHoldStart,
+    onHoldEnd,
     onTranscript,
     onHarnessRequest,
+    onCodeSearch,
+    onSendChat,
+    onAgentUtterance,
     onStatus,
     onError,
     logger = console,
@@ -160,6 +192,10 @@ export class RealtimeVoiceRuntime {
     reconnectMaxDelayMs = 30_000,
     maxBufferedAudioBytes,
     startupTimeoutMs = 15_000,
+    roomQuietGraceMs = 1200,
+    holdTimeoutMs = 120_000,
+    now = Date.now,
+    timers = { setTimeout, clearTimeout },
   }) {
     const config = typeof provider === "string" ? REALTIME_PROVIDERS[provider] : provider;
     if (!config) throw new Error(`Unsupported realtime provider: ${provider}`);
@@ -171,12 +207,31 @@ export class RealtimeVoiceRuntime {
     this.reasoningEffort = reasoningEffort;
     this.instructions = instructions;
     this.agentName = agentName;
+    this.agentNameAliases = agentNameAliases;
     this.mode = mode;
     this.harnessEnabled = harnessEnabled;
     this.onAudio = onAudio;
     this.onBargeIn = onBargeIn;
+    this.onHoldStart = onHoldStart;
+    this.onHoldEnd = onHoldEnd;
+    this.now = now;
+    this.timers = timers;
+    this.roomQuietGraceMs = roomQuietGraceMs;
+    this.holdTimeoutMs = holdTimeoutMs;
+    this.roomSpeaking = false;
+    this.roomBusyUntil = 0;
+    this.responses = new Map();
+    this.heldResponse = null;
+    this.playingResponse = null;
+    this.playbackUntil = 0;
+    this.playbackTimer = null;
+    this.handRaised = false;
+    this.operatorNextResponse = false;
     this.onTranscript = onTranscript;
     this.onHarnessRequest = onHarnessRequest;
+    this.onCodeSearch = onCodeSearch;
+    this.onSendChat = onSendChat;
+    this.onAgentUtterance = onAgentUtterance;
     this.onStatus = onStatus;
     this.onError = onError;
     this.logger = logger;
@@ -200,6 +255,10 @@ export class RealtimeVoiceRuntime {
     this.forceNextResponse = false;
     this.transcriptionTimers = new Map();
     this.latestTranscriptions = new Map();
+    // item_id -> { text, speaker, recorded, evaluated, granted }
+    this.processedInputItems = new Map();
+    this.toolGeneration = 0;
+    this.toolControllers = new Set();
     this.conversationId = null;
     this.startup = null;
     this.captionHints = [];
@@ -262,6 +321,7 @@ export class RealtimeVoiceRuntime {
   async speak(text, options = {}) {
     if (!this.connected) throw new Error(`${this.provider.id} realtime is not connected`);
     this.forceNextResponse = true;
+    this.operatorNextResponse = true;
     for (const event of this.provider.speakEvents(String(text).slice(0, 2_000), options)) {
       this.#send(event);
     }
@@ -269,9 +329,20 @@ export class RealtimeVoiceRuntime {
 
   async close() {
     this.closing = true;
+    this.#invalidateToolWork();
+    this.processedInputItems.clear();
+    this.timers.clearTimeout(this.playbackTimer);
+    await this.#dropHeld();
+    for (const response of this.responses.values()) {
+      clearTimeout(response.cleanupTimer);
+      this.timers.clearTimeout(response.gateTimer);
+    }
+    this.responses.clear();
+    this.currentResponse = null;
+    this.playingResponse = null;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
-    for (const timer of this.transcriptionTimers.values()) clearTimeout(timer);
+    for (const timer of this.transcriptionTimers.values()) this.timers.clearTimeout(timer);
     this.transcriptionTimers.clear();
     clearTimeout(this.currentResponse?.cleanupTimer);
     this.startup?.reject(new Error(`${this.provider.id} realtime closed before session readiness`));
@@ -296,8 +367,9 @@ export class RealtimeVoiceRuntime {
     this.sessionReady = false;
     socket.on("message", (data, isBinary) => {
       const handle = async () => {
+        if (this.socket !== socket || this.closing) return;
         if (isBinary) {
-          await this.onAudio?.(Buffer.from(data), { sampleRate: this.provider.outputRate, numChannels: 1 });
+          await this.#receiveAudio(this.currentResponse, Buffer.from(data));
           return;
         }
         let event;
@@ -338,7 +410,12 @@ export class RealtimeVoiceRuntime {
           model: this.model,
           voice: this.voice,
           instructions: this.instructions,
-          tools: this.harnessEnabled ? [createAskAgentTool()] : [],
+          tools: [
+            ...(this.harnessEnabled ? [createAskAgentTool()] : []),
+            ...(this.onCodeSearch ? [createSearchCodeTool()] : []),
+            ...(this.onSendChat ? [createSendChatTool()] : []),
+            createStaySilentTool(),
+          ],
           reasoningEffort: this.reasoningEffort,
         }),
       }, { beforeReady: true });
@@ -354,8 +431,31 @@ export class RealtimeVoiceRuntime {
 
   #handleClose(socket, code, reason) {
     if (this.socket !== socket) return;
+    this.#invalidateToolWork();
     this.socket = null;
     this.sessionReady = false;
+    this.#enqueue(async () => {
+      this.timers.clearTimeout(this.playbackTimer);
+      await this.#dropHeld();
+      for (const response of this.responses.values()) {
+        clearTimeout(response.cleanupTimer);
+        this.timers.clearTimeout(response.gateTimer);
+        response.cancelled = true;
+      }
+      this.responses.clear();
+      this.currentResponse = null;
+      this.playingResponse = null;
+      this.playbackUntil = 0;
+      this.pendingResponsePermission = null;
+      this.forceNextResponse = false;
+      this.operatorNextResponse = false;
+      this.roomSpeaking = false;
+      this.roomBusyUntil = 0;
+      for (const timer of this.transcriptionTimers.values()) this.timers.clearTimeout(timer);
+      this.transcriptionTimers.clear();
+      this.latestTranscriptions.clear();
+      this.processedInputItems.clear();
+    });
     this.startup?.reject(new Error(`${this.provider.id} realtime disconnected before session readiness`));
     if (this.closing) return;
     this.logger.warn?.(`[${this.provider.id}] disconnected (${code}) ${reason.toString()}`);
@@ -414,25 +514,37 @@ export class RealtimeVoiceRuntime {
       return;
     }
     if (event.type === "input_audio_buffer.speech_started") {
-      await this.onBargeIn?.();
+      this.roomSpeaking = true;
+      return;
+    }
+    if (event.type === "input_audio_buffer.speech_stopped") {
+      this.roomSpeaking = false;
+      this.roomBusyUntil = this.now() + this.roomQuietGraceMs;
       return;
     }
     if (
       event.type === "conversation.item.input_audio_transcription.completed" ||
       event.type === "conversation.item.input_audio_transcription.done"
     ) {
-      await this.#handleInputTranscript(transcriptText(event));
+      const key = event.item_id ?? "current";
+      this.timers.clearTimeout(this.transcriptionTimers.get(key));
+      this.transcriptionTimers.delete(key);
+      this.latestTranscriptions.delete(key);
+      await this.#handleInputItem(key, transcriptText(event), { final: true });
+      // Providers without item IDs can only be deduplicated until their final event.
+      if (!event.item_id) this.processedInputItems.delete(key);
       return;
     }
     if (event.type === "conversation.item.input_audio_transcription.updated") {
+      this.roomBusyUntil = this.now() + this.roomQuietGraceMs;
       const key = event.item_id ?? "current";
       this.latestTranscriptions.set(key, transcriptText(event));
-      clearTimeout(this.transcriptionTimers.get(key));
-      const timer = setTimeout(() => {
+      this.timers.clearTimeout(this.transcriptionTimers.get(key));
+      const timer = this.timers.setTimeout(() => {
         this.transcriptionTimers.delete(key);
         const text = this.latestTranscriptions.get(key);
         this.latestTranscriptions.delete(key);
-        this.#handleInputTranscript(text).catch((error) => this.logger.error?.(`[${this.provider.id}] ${error.message}`));
+        this.#enqueue(() => this.#handleInputItem(key, text));
       }, 300);
       timer.unref?.();
       this.transcriptionTimers.set(key, timer);
@@ -441,19 +553,38 @@ export class RealtimeVoiceRuntime {
     if (event.type === "response.created") {
       const forced = this.forceNextResponse;
       this.forceNextResponse = false;
-      const predecided = forced || this.mode !== "passive" || this.pendingResponsePermission !== null;
-      const allowed = forced || this.mode !== "passive" || this.pendingResponsePermission === true;
+      const predecided = forced || this.pendingResponsePermission !== null ||
+        (this.mode !== "passive" && !this.heldResponse && !this.#isPlaying() && !this.#roomBusy());
+      const allowed = forced || (this.pendingResponsePermission ?? this.mode !== "passive");
       this.pendingResponsePermission = null;
       clearTimeout(this.currentResponse?.cleanupTimer);
       this.currentResponse = {
         id: event.response?.id,
         decided: predecided,
         allowed,
+        operator: this.operatorNextResponse,
+        forced,
+        speechState: forced ? "speech" : "pending",
+        gateAudio: [],
+        gateTimer: null,
         done: false,
         bufferedAudio: [],
+        generatedAudioBytes: 0,
+        playedAudioBytes: 0,
+        playbackSegments: [],
         pendingCalls: [],
         cleanupTimer: null,
       };
+      this.operatorNextResponse = false;
+      this.responses.set(this.currentResponse.id, this.currentResponse);
+      // Retain recent IDs to reject late deltas from cancelled/completed turns.
+      for (const [id, response] of this.responses) {
+        if (this.responses.size <= 64) break;
+        if (response !== this.currentResponse && response !== this.heldResponse && response !== this.playingResponse) {
+          this.timers.clearTimeout(response.gateTimer);
+          this.responses.delete(id);
+        }
+      }
       if (predecided && !allowed && this.connected) {
         this.#send({ type: "response.cancel", response_id: this.currentResponse.id });
       }
@@ -462,73 +593,397 @@ export class RealtimeVoiceRuntime {
     if (event.type === "response.output_audio.delta" || event.type === "response.audio.delta") {
       const audio = Buffer.from(event.delta ?? event.audio ?? "", "base64");
       if (!audio.length) return;
-      if (!this.currentResponse || this.currentResponse.allowed) {
-        await this.onAudio?.(audio, { sampleRate: this.provider.outputRate, numChannels: 1 });
-      } else if (!this.currentResponse.decided) {
-        this.currentResponse.bufferedAudio.push(audio);
+      await this.#receiveAudio(this.#responseFor(event), audio);
+      return;
+    }
+    if (event.type === "response.output_audio_transcript.delta" || event.type === "response.audio_transcript.delta") {
+      const response = this.#responseFor(event);
+      if (response && !response.cancelled) {
+        const key = `${event.item_id ?? "speech"}:${event.content_index ?? 0}`;
+        (response.audioTranscripts ??= new Map()).set(key,
+          (response.audioTranscripts.get(key) ?? "") + String(event.delta ?? ""));
+        await this.#checkSpeechGate(response);
       }
       return;
     }
     if (event.type === "response.output_audio_transcript.done" || event.type === "response.audio_transcript.done") {
       const text = transcriptText(event);
-      if (text && (!this.currentResponse || this.currentResponse.allowed)) {
+      const response = this.#responseFor(event);
+      if (response && !response.cancelled) {
+        const key = `${event.item_id ?? "speech"}:${event.content_index ?? 0}`;
+        (response.audioTranscripts ??= new Map()).set(key, text || response.audioTranscripts.get(key) || "");
+        (response.finalAudioTranscripts ??= new Set()).add(key);
+        await this.#checkSpeechGate(response, { final: true });
+        this.#emitAgentUtterance(response);
+      }
+      if (text && response?.allowed && !response.cancelled) {
         await this.onTranscript?.({ speaker: this.agentName, text, kind: "assistant" });
       }
       return;
     }
     if (event.type === "response.function_call_arguments.done") {
-      await this.#handleFunctionCall(event);
+      if (event.name === "stay_silent") {
+        const response = this.#responseFor(event);
+        if (response && !response.cancelled) {
+          await this.#silenceResponse(response);
+          this.#send({ type: "conversation.item.create", item: {
+            type: "function_call_output", call_id: event.call_id, output: '{"silent":true}',
+          } });
+        }
+        return;
+      }
+      this.#handleFunctionCall(event);
       return;
     }
     if (event.type === "response.done") {
-      if (!this.currentResponse) return;
-      this.currentResponse.done = true;
-      if (this.currentResponse.decided) {
-        this.currentResponse = null;
+      const response = this.#responseFor(event);
+      if (!response) return;
+      // Only this response's own tool work is discarded; unrelated cancels
+      // (ambient VAD turns) must not touch other tools or pending permissions.
+      if (["cancelled", "failed"].includes(event.response?.status)) this.#cancel(response);
+      await this.#checkSpeechGate(response, { final: true });
+      response.done = true;
+      this.#emitAgentUtterance(response);
+      this.#continueAfterTools(response);
+      if (response.decided) {
+        if (this.currentResponse === response) this.currentResponse = null;
       } else {
-        const response = this.currentResponse;
         response.cleanupTimer = setTimeout(() => {
           if (this.currentResponse === response) this.currentResponse = null;
+          response.bufferedAudio = [];
+          response.gateAudio = [];
+          this.timers.clearTimeout(response.gateTimer);
+          response.pendingCalls = [];
+          response.cancelled = true;
         }, 2_000);
         response.cleanupTimer.unref?.();
       }
+      await this.#drainHeld();
     }
   }
 
-  async #handleInputTranscript(text) {
+  #enqueue(work) {
+    this.eventQueue = this.eventQueue.then(work).catch((error) => {
+      this.logger.error?.(`[${this.provider.id}] ${error.message}`);
+      this.onError?.(error);
+    });
+  }
+
+  #responseFor(event) {
+    const id = event.response_id ?? event.response?.id;
+    return id === undefined ? this.currentResponse : this.responses.get(id);
+  }
+
+  #roomBusy() {
+    return this.roomSpeaking || this.now() < this.roomBusyUntil;
+  }
+
+  #isPlaying() {
+    return this.playingResponse && !this.playingResponse.cancelled &&
+      (!this.playingResponse.done || this.now() < this.playbackUntil);
+  }
+
+  #emitAgentUtterance(response, interrupted = false) {
+    if (!response?.audioPlayed || response.cancelled || response.utteranceEmitted) return;
+    if (!interrupted && (!response.done || this.heldResponse === response || this.now() < response.playbackUntil)) return;
+    if (!interrupted && (!response.audioTranscripts?.size || response.finalAudioTranscripts?.size !== response.audioTranscripts.size)) return;
+    let text = [...(response.audioTranscripts?.values() ?? [])].join(" ").trim();
+    if (!text || (!response.forced && silenceTextState(text, { final: true }) === "silence")) return;
+    if (interrupted) {
+      const generated = response.generatedAudioBytes;
+      const bytesPerMs = this.provider.outputRate * 2 / 1000;
+      // Enqueue acknowledgements are the available playback signal. Estimate
+      // only delivered PCM at its scheduled start, excluding gaps and held audio.
+      response.playedAudioBytes = Math.min(generated, response.playbackSegments.reduce((total, segment) =>
+        total + Math.min(segment.bytes, Math.max(0, this.now() - segment.startsAt) * bytesPerMs), 0));
+      if (!(generated > 0) || !(response.playedAudioBytes > 0)) return;
+      const limit = Math.floor(text.length * response.playedAudioBytes / generated);
+      const words = [...text.matchAll(/\S+/gu)].filter(word => word.index + word[0].length <= limit);
+      if (words.length < 2) return;
+      const last = words.at(-1);
+      text = text.slice(0, last.index + last[0].length);
+    }
+    response.utteranceEmitted = true;
+    // Posting chat must never block audio/control events or transcript recording.
+    Promise.resolve().then(() => this.onAgentUtterance?.({ text, responseId: response.id, interrupted }))
+      .catch(error => this.logger.warn?.(`[${this.provider.id}] utterance callback failed: ${error.message}`));
+  }
+
+  #cancel(response) {
+    if (!response || response.cancelled) return;
+    response.cancelled = true;
+    for (const controller of response.toolControllers ?? []) controller.abort();
+    response.allowed = false;
+    response.decided = true;
+    response.bufferedAudio = [];
+    response.gateAudio = [];
+    this.timers.clearTimeout(response.gateTimer);
+    response.pendingCalls = [];
+    clearTimeout(response.cleanupTimer);
+    if (!response.done && this.connected) this.#send({ type: "response.cancel", response_id: response.id });
+  }
+
+  async #setHand(raised) {
+    if (this.handRaised === raised) return;
+    this.handRaised = raised;
+    await (raised ? this.onHoldStart?.() : this.onHoldEnd?.());
+  }
+
+  async #dropHeld({ keepHand = false } = {}) {
+    const held = this.heldResponse;
+    this.heldResponse = null;
+    if (held) {
+      this.timers.clearTimeout(held.holdTimer);
+      this.#cancel(held);
+    }
+    if (!keepHand) await this.#setHand(false);
+  }
+
+  async #hold(response, audio) {
+    if (this.heldResponse !== response) {
+      const needsInvite = this.heldResponse?.needsInvite || this.#roomBusy();
+      await this.#dropHeld({ keepHand: true });
+      this.heldResponse = response;
+      response.needsInvite = needsInvite;
+      response.holdTimer = this.timers.setTimeout(() => this.#enqueue(async () => {
+        if (this.heldResponse === response) await this.#dropHeld();
+      }), this.holdTimeoutMs);
+      response.holdTimer?.unref?.();
+    }
+    response.bufferedAudio.push(audio);
+    if (response.needsInvite) await this.#setHand(true);
+  }
+
+  async #play(response, audio) {
+    this.playingResponse = response;
+    response.started = true;
+    let delivered;
+    try {
+      delivered = await this.onAudio?.(audio, { sampleRate: this.provider.outputRate, numChannels: 1 });
+    } catch (error) {
+      response.playbackPrefixBroken = true;
+      throw error;
+    }
+    // PCM16 mono duration mirrors the transport's WebAudio playback cursor.
+    const startsAt = Math.max(this.now() + 15, this.playbackUntil);
+    if (this.onAudio && delivered !== false) {
+      response.audioPlayed = true;
+      if (!response.playbackPrefixBroken) response.playbackSegments.push({ startsAt, bytes: audio.length });
+    } else response.playbackPrefixBroken = true;
+    this.playbackUntil = startsAt + audio.length / (this.provider.outputRate * 2) * 1000;
+    response.playbackUntil = this.playbackUntil;
+    this.timers.clearTimeout(this.playbackTimer);
+    this.playbackTimer = this.timers.setTimeout(() => this.#enqueue(async () => {
+      for (const played of this.responses.values()) this.#emitAgentUtterance(played);
+      await this.#drainHeld();
+    }),
+      Math.max(1, this.playbackUntil - this.now()));
+    this.playbackTimer?.unref?.();
+  }
+
+  async #silenceResponse(response) {
+    response.speechState = "silence";
+    this.#cancel(response);
+    response.audioPlayed = false;
+    if (this.heldResponse === response) await this.#dropHeld();
+    if (this.playingResponse === response) {
+      this.playingResponse = null;
+      this.playbackUntil = 0;
+      this.timers.clearTimeout(this.playbackTimer);
+      await this.onBargeIn?.();
+    }
+  }
+
+  async #checkSpeechGate(response, { final = false, expired = false } = {}) {
+    if (response.speechState !== "pending" || response.cancelled) return;
+    const text = [...(response.audioTranscripts?.values() ?? [])].join(" ");
+    // Completion without text is not evidence of speech. Providers may send
+    // transcripts late or omit them; only the hard deadline opens that fallback.
+    if (!text.trim() && !expired) return;
+    const state = silenceTextState(text, { final: final || expired || response.done });
+    if (state === "silence") await this.#silenceResponse(response);
+    else if (state === "speech") await this.#passSpeechGate(response);
+    else this.#armSpeechGate(response);
+  }
+
+  #armSpeechGate(response) {
+    if (response.gateTimer !== null) return;
+    response.gateTimer = this.timers.setTimeout(() => this.#enqueue(async () => {
+      if (response.cancelled || response.speechState !== "pending" || this.closing) return;
+      const text = [...(response.audioTranscripts?.values() ?? [])].join(" ");
+      if (!text.trim()) this.logger.warn?.("[voice] no transcript within 1500 ms; playing unclassified audio");
+      await this.#checkSpeechGate(response, { expired: true });
+    }), SPEECH_GATE_TIMEOUT_MS);
+    response.gateTimer?.unref?.();
+  }
+
+  async #passSpeechGate(response) {
+    if (response.cancelled || response.speechState !== "pending" || this.closing) return;
+    response.speechState = "speech";
+    this.timers.clearTimeout(response.gateTimer);
+    response.gateTimer = null;
+    for (const audio of response.gateAudio.splice(0)) await this.#receiveAudio(response, audio, { buffered: true });
+  }
+
+  async #receiveAudio(response, audio, { buffered = false } = {}) {
+    if (!response || response.cancelled || !audio.length) return;
+    if (!buffered) response.generatedAudioBytes += audio.length;
+    if (response.speechState === "pending") {
+      response.gateAudio.push(audio);
+      this.#armSpeechGate(response);
+      return;
+    }
+    if (!response.decided) { response.bufferedAudio.push(audio); return; }
+    if (!response.allowed) return;
+    if (!response.operator && (this.heldResponse === response ||
+      (!response.started && (this.heldResponse || this.#roomBusy() || this.#isPlaying())))) {
+      await this.#hold(response, audio);
+      return;
+    }
+    await this.#play(response, audio);
+  }
+
+  async #drainHeld() {
+    const response = this.heldResponse;
+    if (!response || response.needsInvite || this.#isPlaying()) return;
+    if (!response.invited && this.#roomBusy()) {
+      response.needsInvite = true;
+      await this.#setHand(true);
+      return;
+    }
+    this.heldResponse = null;
+    this.timers.clearTimeout(response.holdTimer);
+    await this.#setHand(false);
+    const audio = response.bufferedAudio.splice(0);
+    for (const chunk of audio) await this.#play(response, chunk);
+  }
+
+  #suppressControlResponse() {
+    if (this.currentResponse && !this.currentResponse.decided) {
+      this.#cancel(this.currentResponse);
+    } else {
+      this.pendingResponsePermission = false;
+    }
+  }
+
+  // Global invalidation: only an addressed stop, close, or disconnect.
+  #invalidateToolWork() {
+    this.toolGeneration += 1;
+    for (const controller of this.toolControllers) controller.abort();
+    this.toolControllers.clear();
+    this.forceNextResponse = false;
+    this.operatorNextResponse = false;
+    this.pendingResponsePermission = null;
+  }
+
+  // A debounced partial is evaluated early for control cues, but the final text
+  // is always evaluated too (a partial "Atlas," may finish as "Atlas, stop") and
+  // is the only one recorded. An item can grant response permission only once.
+  async #handleInputItem(key, text, { final = false } = {}) {
     const clean = String(text ?? "").trim();
     if (!clean) return;
-    const speaker = this.#matchCaptionSpeaker(clean);
-    await this.onTranscript?.({ speaker, text: clean, kind: "speech" });
-    if (this.mode !== "passive") return;
-    const dismissed = isDismissal(clean);
-    const directlyAddressed = utteranceAddressesAgent(clean, this.agentName) && !dismissed;
+    let item = this.processedInputItems.get(key);
+    if (!item) {
+      item = { text: null, speaker: null, recorded: false, evaluated: false, granted: false };
+      this.processedInputItems.set(key, item);
+      for (const oldKey of this.processedInputItems.keys()) {
+        if (this.processedInputItems.size <= 256) break;
+        this.processedInputItems.delete(oldKey);
+      }
+    }
+    // Once the final arrived, a late debounced partial never revises the item.
+    if (!final && item.recorded) return;
+    const changed = item.text !== clean;
+    if (!changed && (item.recorded || !final)) return;
+    item.text = clean;
+    if (!item.speaker || item.speaker === "Meeting") item.speaker = this.#matchCaptionSpeaker(clean);
+    if (final && !item.recorded) {
+      item.recorded = true;
+      await this.onTranscript?.({ speaker: item.speaker, text: clean, kind: "speech" });
+    }
+    if (changed) await this.#handleInputTranscript(clean, item);
+  }
+
+  async #handleInputTranscript(clean, item) {
+    this.roomBusyUntil = this.now() + this.roomQuietGraceMs;
+    const speaker = item.speaker;
+    const command = addressedCommandKind(clean, this.agentName, this.agentNameAliases);
+    const addressed = utteranceAddressesAgent(clean, this.agentName, this.agentNameAliases);
+    const dismissed = isDismissal(clean) || command === "negation";
+    // Control utterances (stop, held dismissal/invite) never grant permission,
+    // including through a later revision of the same item.
+    const markControl = () => { item.evaluated = true; item.control = true; };
+    if (command === "stop") {
+      markControl();
+      this.#invalidateToolWork();
+      this.followupUntil = 0;
+      this.followupSpeaker = null;
+      this.#suppressControlResponse();
+      const speaking = this.#isPlaying() || (this.currentResponse?.allowed && !this.currentResponse.done);
+      this.#emitAgentUtterance(this.playingResponse, true);
+      this.#cancel(this.currentResponse);
+      this.#cancel(this.playingResponse);
+      // Completed generation can still have unclassified audio waiting on its
+      // deadline after currentResponse has been cleared.
+      for (const response of this.responses.values()) {
+        if (response.speechState === "pending") this.#cancel(response);
+      }
+      await this.#dropHeld();
+      this.pendingResponsePermission = false;
+      this.playingResponse = null;
+      this.playbackUntil = 0;
+      this.timers.clearTimeout(this.playbackTimer);
+      if (speaking) await this.onBargeIn?.();
+      return;
+    }
+    if (this.heldResponse && addressed && dismissed) {
+      markControl();
+      this.#suppressControlResponse();
+      return;
+    }
+    if (this.heldResponse && command === "invite") {
+      markControl();
+      this.#suppressControlResponse();
+      this.heldResponse.needsInvite = false;
+      this.heldResponse.invited = true;
+      await this.#setHand(false);
+      await this.#drainHeld();
+      return;
+    }
+    const directlyAddressed = addressed && !dismissed;
     if (directlyAddressed) {
-      this.followupUntil = Date.now() + 45_000;
+      this.followupUntil = this.now() + 45_000;
       this.followupSpeaker = speaker;
     } else if (speaker !== "Meeting" && this.followupSpeaker && speaker !== this.followupSpeaker) {
       this.followupUntil = 0;
       this.followupSpeaker = null;
     }
     const sameSpeaker = speaker === "Meeting" || speaker === this.followupSpeaker;
-    const inFollowup = !dismissed && sameSpeaker && isFollowupCue(clean) && Date.now() < this.followupUntil;
-    const allowed = directlyAddressed || inFollowup;
+    const inFollowup = !dismissed && sameSpeaker && isFollowupCue(clean) && this.now() < this.followupUntil;
+    const allowed = this.mode !== "passive" || directlyAddressed || inFollowup;
+    // The completed question yields the floor to its answer. Other room speech
+    // (including a new VAD speech_started before transcription arrives) still holds it.
+    if ((directlyAddressed || inFollowup) && !this.roomSpeaking) this.roomBusyUntil = 0;
+    // A revised transcript of the same item may grant permission it had not yet
+    // granted, but never a second time and never revoke an earlier decision.
+    if (item.evaluated && (item.control || item.granted || !allowed)) return;
+    item.evaluated = true;
+    if (allowed) item.granted = true;
     if (this.currentResponse && !this.currentResponse.decided) {
-      clearTimeout(this.currentResponse.cleanupTimer);
-      this.currentResponse.decided = true;
-      this.currentResponse.allowed = allowed;
+      const response = this.currentResponse;
+      clearTimeout(response.cleanupTimer);
+      response.decided = true;
+      response.allowed = allowed;
+      const bufferedAudio = response.bufferedAudio.splice(0);
       if (allowed) {
-        for (const audio of this.currentResponse.bufferedAudio) {
-          await this.onAudio?.(audio, { sampleRate: this.provider.outputRate, numChannels: 1 });
-        }
-        for (const call of this.currentResponse.pendingCalls) await this.#handleFunctionCall(call);
-      } else if (this.connected) {
-        this.#send({ type: "response.cancel", response_id: this.currentResponse.id });
+        for (const audio of bufferedAudio) await this.#receiveAudio(response, audio, { buffered: true });
+        for (const call of response.pendingCalls) this.#handleFunctionCall(call);
+      } else {
+        this.#cancel(response);
       }
-      this.currentResponse.bufferedAudio = [];
-      this.currentResponse.pendingCalls = [];
-      if (this.currentResponse.done) this.currentResponse = null;
-    } else if (!this.currentResponse) {
+      response.pendingCalls = [];
+      if (response.done) this.currentResponse = null;
+    } else {
       // Providers do not guarantee whether transcription or response.created
       // arrives first, so carry this decision into the next response.
       this.pendingResponsePermission = allowed;
@@ -552,29 +1007,78 @@ export class RealtimeVoiceRuntime {
     return match.speaker;
   }
 
-  async #handleFunctionCall(event) {
-    if (!["ask_agent", "ask_codex"].includes(event.name) || !this.onHarnessRequest) return;
-    if (this.mode === "passive" && this.currentResponse && !this.currentResponse.decided) {
-      this.currentResponse.pendingCalls.push(event);
+  #handleFunctionCall(event) {
+    const isSearch = event.name === "search_code";
+    const isChat = event.name === "send_chat_message";
+    const handler = isSearch ? this.onCodeSearch
+      : isChat ? this.onSendChat
+      : ["ask_agent", "ask_codex"].includes(event.name) ? this.onHarnessRequest : null;
+    if (!handler) return;
+    const response = this.#responseFor(event);
+    if (response?.cancelled || (event.response_id !== undefined && !response)) return;
+    if (response && !response.decided) {
+      response.pendingCalls.push(event);
       return;
     }
-    if (this.mode === "passive" && !this.currentResponse?.allowed) return;
-    let output;
-    try {
-      output = await this.onHarnessRequest(JSON.parse(event.arguments));
-    } catch (error) {
-      output = { error: error.message };
-    }
-    this.#send({
-      type: "conversation.item.create",
-      item: {
-        type: "function_call_output",
-        call_id: event.call_id,
-        output: JSON.stringify(output),
-      },
+    if ((response && !response.allowed) || (this.mode === "passive" && !response?.allowed)) return;
+    // The event queue owns state changes, but never waits for external tool work.
+    // Tool work belongs to its response: parallel calls share one continuation.
+    // Calls without a response_id cannot be grouped, so each continues alone.
+    const owner = event.response_id !== undefined && response ? response : { done: true, parent: response };
+    owner.toolGeneration = this.toolGeneration;
+    owner.toolSocket = this.socket;
+    owner.outstandingCalls = (owner.outstandingCalls ?? 0) + 1;
+    const controller = new AbortController();
+    this.toolControllers.add(controller);
+    (owner.toolControllers ??= new Set()).add(controller);
+    if (owner.parent) (owner.parent.toolControllers ??= new Set()).add(controller);
+    void this.#runFunctionCall(event, handler, isSearch, controller.signal).then((output) => {
+      this.#enqueue(() => {
+        this.toolControllers.delete(controller);
+        owner.toolControllers.delete(controller);
+        owner.parent?.toolControllers.delete(controller);
+        owner.outstandingCalls -= 1;
+        if (this.#toolWorkStale(owner)) return;
+        this.#send({
+          type: "conversation.item.create",
+          item: { type: "function_call_output", call_id: event.call_id, output: JSON.stringify(output) },
+        });
+        owner.toolOutputsReady = true;
+        this.#continueAfterTools(owner);
+      });
     });
+  }
+
+  #toolWorkStale(owner) {
+    return owner.toolGeneration !== this.toolGeneration || owner.cancelled || owner.parent?.cancelled ||
+      owner.toolSocket !== this.socket || !this.connected || this.closing;
+  }
+
+  // Continue once, after every call of the response has output and the
+  // response itself is done (further calls may still be streaming before that).
+  #continueAfterTools(owner) {
+    if (!owner?.toolOutputsReady || owner.outstandingCalls > 0 || !owner.done || this.#toolWorkStale(owner)) return;
+    owner.toolOutputsReady = false;
     this.forceNextResponse = true;
     this.#send({ type: "response.create" });
+  }
+
+  async #runFunctionCall(event, handler, isSearch, signal) {
+    const isChat = event.name === "send_chat_message";
+    let output;
+    try {
+      const args = JSON.parse(event.arguments);
+      if (isSearch && (typeof args?.query !== "string" || !args.query.trim())) {
+        throw new Error("query must be a nonempty string");
+      }
+      if (isChat && (typeof args?.text !== "string" || !args.text.trim())) throw new Error("text must be a nonempty string");
+      output = await handler(isSearch ? { query: args.query } : isChat ? { text: args.text } : args, { signal });
+      if (isChat) output = output === true || output === "sent" ? "sent" : "Chat send failed.";
+    } catch (error) {
+      output = isChat ? "Chat send failed." : isSearch ? "Code search failed. Try a more specific query."
+        : { error: error.message };
+    }
+    return output;
   }
 
   #send(message, { beforeReady = false } = {}) {

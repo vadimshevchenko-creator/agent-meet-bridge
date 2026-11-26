@@ -548,6 +548,81 @@ async function findCaptionControl(page, state) {
   return hiddenMatch;
 }
 
+export function handControlStateFromLabel(label) {
+  const clean = String(label ?? "").trim();
+  if (/^(?:raise hand|підняти руку|поднять руку)(?:\s*\([^)]*\))?$/iu.test(clean)) return "raise";
+  if (/^(?:lower hand|опустити руку|опустить руку)(?:\s*\([^)]*\))?$/iu.test(clean)) return "lower";
+  return null;
+}
+
+export function chatControlKindFromLabel(label) {
+  const clean = String(label ?? "").trim().replace(/\s*\([^)]*\)\s*$/u, "");
+  if (/^(?:chat(?: with everyone)?|чат(?: з усіма| со всеми)?)$/iu.test(clean)) return "open";
+  if (/^(?:send a message|надіслати повідомлення|отправить сообщение)$/iu.test(clean)) return "input";
+  if (/^(?:send|надіслати|отправить)$/iu.test(clean)) return "send";
+  return null;
+}
+
+export function splitChatMessage(text, max = 500) {
+  let remaining = String(text ?? "").trim();
+  const limit = Number.isFinite(max) ? Math.max(1, Math.floor(max)) : 500;
+  const messages = [];
+  while (remaining.length > limit) {
+    const head = remaining.slice(0, limit + 1);
+    const sentences = [...head.matchAll(/[.!?…](?:\s+|$)/gu)].filter(match => match.index < limit);
+    let cut = sentences.at(-1)?.index;
+    if (cut !== undefined) cut += 1;
+    else cut = head.search(/\s+\S*$/u);
+    if (!cut || cut < 0) cut = limit;
+    // Avoid splitting a UTF-16 surrogate pair in long unbroken text.
+    if (cut > 1 && /[\uD800-\uDBFF]/u.test(remaining[cut - 1])) cut -= 1;
+    messages.push(remaining.slice(0, cut).trim());
+    remaining = remaining.slice(cut).trim();
+  }
+  if (remaining) messages.push(remaining);
+  return messages;
+}
+
+async function findChatControl(page, kind) {
+  const controls = page.locator(kind === "input"
+    ? 'textarea, [contenteditable="true"], [role="textbox"]'
+    : 'button, [role="button"]');
+  for (let i = 0, count = await controls.count(); i < count; i += 1) {
+    const control = controls.nth(i);
+    if (!await control.isVisible()) continue;
+    const labels = await control.evaluate(element => [
+      element.getAttribute("aria-label"), element.getAttribute("data-tooltip"),
+      element.getAttribute("title"), element.getAttribute("placeholder"), element.textContent,
+    ]);
+    if (labels.some(label => chatControlKindFromLabel(label) === kind)) return control;
+  }
+  if (kind !== "input") return null;
+  // Only fall back within an identified chat panel, never another Meet editor.
+  const fallback = page.locator('[role="complementary"], [role="dialog"], [role="region"]')
+    .filter({ hasText: /Chat(?: with everyone)?|Чат(?: з усіма| со всеми)?/iu })
+    .locator('textarea, [contenteditable="true"]');
+  for (let i = 0, count = await fallback.count(); i < count; i += 1) {
+    if (await fallback.nth(i).isVisible()) return fallback.nth(i);
+  }
+  return null;
+}
+
+async function findHandControl(page) {
+  const controls = page.locator('button, [role="button"]');
+  const count = await controls.count();
+  for (let index = 0; index < count; index += 1) {
+    const control = controls.nth(index);
+    if (!await control.isVisible()) continue;
+    const labels = await control.evaluate((element) => [
+      element.getAttribute("aria-label"), element.getAttribute("data-tooltip"),
+      element.getAttribute("title"), element.textContent,
+    ]);
+    const state = labels.map(handControlStateFromLabel).find(Boolean);
+    if (state) return { control, state };
+  }
+  return null;
+}
+
 async function ensureMeetCaptions(page, logger) {
   if (await findCaptionControl(page, "on")) return "on";
 
@@ -801,6 +876,11 @@ export class BrowserMeetTransport {
     this.maxReconnectAttempts = maxReconnectAttempts;
     this.context = null;
     this.page = null;
+    this.handRaised = false;
+    this.handQueue = Promise.resolve();
+    this.chatQueue = Promise.resolve();
+    this.chatGeneration = 0;
+    this.chatDisabled = false;
     this.presenceTimer = null;
     this.seenOthers = false;
     this.aloneSince = null;
@@ -948,6 +1028,7 @@ export class BrowserMeetTransport {
   }
 
   async #joinOnce() {
+    this.handRaised = false;
     this.captionState = "unknown";
     this.audioFrames = 0;
     this.audibleFrames = 0;
@@ -1097,11 +1178,12 @@ export class BrowserMeetTransport {
   }
 
   async playAudio(pcmBytes, sampleRate = AUDIO_SAMPLE_RATE) {
-    if (!this.page || this.page.isClosed()) return;
+    if (!this.page || this.page.isClosed()) return false;
     await this.page.evaluate(
       ({ base64Pcm, sampleRate }) => window.__meetingAgentPlayPcm(base64Pcm, sampleRate),
       { base64Pcm: Buffer.from(pcmBytes).toString("base64"), sampleRate },
     );
+    return true;
   }
 
   async expectAgentSpeech(text, ttlMs = 30_000) {
@@ -1122,8 +1204,94 @@ export class BrowserMeetTransport {
     await this.page.evaluate(() => window.__meetingAgentClearPlayback());
   }
 
+  async raiseHand() {
+    return this.#setHandRaised(true);
+  }
+
+  #setChatDisabled(disabled) {
+    if (this.chatDisabled === disabled) return;
+    this.chatDisabled = disabled;
+    if (disabled) this.logger.warn?.("[meet] chat send failed: chat disabled by host");
+    else this.logger.info?.("[meet] chat available again");
+  }
+
+  async sendChatMessage(text, { signal } = {}) {
+    const generation = this.chatGeneration;
+    const cancelled = () => signal?.aborted || this.intentionalClose || generation !== this.chatGeneration;
+    this.chatQueue = this.chatQueue.then(async () => {
+      if (cancelled()) return false;
+      const messages = splitChatMessage(text);
+      if (!messages.length) return false;
+      if (!this.page || this.page.isClosed()) throw new Error("meeting page unavailable");
+      let input = await findChatControl(this.page, "input");
+      if (!input) {
+        const opener = await findChatControl(this.page, "open");
+        if (!opener) throw new Error("chat control unavailable");
+        if (!await opener.isEnabled()) {
+          this.#setChatDisabled(true);
+          return false;
+        }
+        const alreadyOpen = await opener.getAttribute("aria-expanded") === "true" ||
+          await opener.getAttribute("aria-pressed") === "true";
+        if (cancelled()) return false;
+        if (!alreadyOpen) await opener.click({ timeout: 1500 });
+        // Meet renders the panel asynchronously after the control is clicked.
+        for (let attempt = 0; attempt < 6 && !input; attempt += 1) {
+          if (cancelled()) return false;
+          input = await findChatControl(this.page, "input");
+          if (!input) await this.page.waitForTimeout(200);
+        }
+      }
+      if (cancelled()) return false;
+      // Playwright's isEnabled includes native disabled and aria-disabled.
+      // Inspect the composer on every send; meeting messages are not notices.
+      const disabled = !input || !await input.isEnabled() || !await input.isEditable();
+      this.#setChatDisabled(disabled);
+      if (disabled) {
+        return false;
+      }
+      for (const message of messages) {
+        if (cancelled()) return false;
+        await input.fill(message, { timeout: 1500 });
+        const send = await findChatControl(this.page, "send");
+        if (cancelled()) return false;
+        if (send) await send.click({ timeout: 1500 });
+        else await input.press("Enter", { timeout: 1500 });
+      }
+      return !cancelled();
+    }).catch(error => {
+      if (cancelled()) return false;
+      this.logger.warn?.(`[meet] chat send failed: ${error.message}`);
+      return false;
+    });
+    return this.chatQueue;
+  }
+
+  async lowerHand() {
+    return this.#setHandRaised(false);
+  }
+
+  #setHandRaised(raised) {
+    // Serialize toggles so a quick invite cannot race an in-flight raise.
+    this.handQueue = this.handQueue.then(async () => {
+      if (!this.page || this.page.isClosed()) { this.handRaised = false; return; }
+      const match = await findHandControl(this.page);
+      if (match) this.handRaised = match.state === "lower";
+      if (this.handRaised === raised) return;
+      if (match) await match.control.click({ timeout: 1500 });
+      else await this.page.keyboard.press("Control+Meta+h");
+      this.handRaised = raised;
+    }).catch((error) => {
+      this.logger.warn?.(`[meet] ${raised ? "raise" : "lower"} hand failed: ${error.message}`);
+    });
+    return this.handQueue;
+  }
+
   async close() {
     this.intentionalClose = true;
+    this.chatGeneration += 1;
+    this.chatQueue = Promise.resolve();
+    await this.lowerHand();
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     clearInterval(this.presenceTimer);

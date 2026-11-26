@@ -27,6 +27,7 @@
     "node": ">=22"
   },
   "scripts": {
+    "index": "node scripts/build-project-index.mjs",
     "assistant": "node src/cli.mjs",
     "sidecar": "node scripts/preview-sidecar.mjs",
     "setup:local": "node scripts/setup-local.mjs",

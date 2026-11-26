@@ -1,29 +1,57 @@
 import path from "node:path";
 import { lstat, readdir, readFile } from "node:fs/promises";
 
-const IGNORED_DIRECTORIES = new Set([
+export const IGNORED_DIRECTORIES = new Set([
   ".git", ".hg", ".svn", "node_modules", "vendor", "dist", "build", "coverage",
   ".next", ".nuxt", ".cache", ".venv", "venv", "data",
 ]);
-const TEXT_EXTENSIONS = new Set([
+export const TEXT_EXTENSIONS = new Set([
   ".c", ".cc", ".cpp", ".css", ".go", ".graphql", ".h", ".html", ".java",
   ".js", ".jsx", ".json", ".kt", ".md", ".mjs", ".php", ".py", ".rb",
   ".rs", ".sh", ".sql", ".swift", ".toml", ".ts", ".tsx", ".txt", ".vue",
   ".xml", ".yaml", ".yml",
 ]);
-const IMPORTANT_NAMES = new Set([
-  "agents.md", "readme.md", "package.json", "pyproject.toml", "cargo.toml",
+export const IMPORTANT_NAMES = new Set([
+  "agents.md", "claude.md", "readme.md", "package.json", "pyproject.toml", "cargo.toml",
   "go.mod", "gemfile", "composer.json", "dockerfile",
 ]);
 
-function isSensitive(relativePath) {
+export function isSensitive(relativePath) {
   const lower = relativePath.toLowerCase();
   const base = path.basename(lower);
   return (
     base === ".env" || base.startsWith(".env.") ||
+    /(?:^|\.)local(?:\.|$)/.test(base) ||
+    [".npmrc", ".netrc", ".pypirc", "firebase.json"].includes(base) ||
+    /service[-_]?account/i.test(base) ||
     /(?:^|[._-])(?:secret|secrets|credential|credentials|private-key|token)(?:[._-]|$)/.test(base) ||
     [".pem", ".p12", ".pfx", ".key", ".keystore"].includes(path.extname(base))
   );
+}
+
+// One eligibility rule for repository text tools (code search and the project
+// pack): no ignored/sensitive paths, lockfiles, or minified bundles.
+export function isSearchableFile(relative) {
+  const parts = String(relative).split(/[\\/]/);
+  const base = parts.at(-1).toLowerCase();
+  return !parts.some((part) => IGNORED_DIRECTORIES.has(part.toLowerCase()) || isSensitive(part)) &&
+    !/(?:^|[.-])lock(?:[.-]|$)|\.min\./i.test(base) &&
+    !["npm-shrinkwrap.json", "bun.lockb"].includes(base) &&
+    (TEXT_EXTENSIONS.has(path.extname(base)) || IMPORTANT_NAMES.has(base));
+}
+
+const GENERATED_DIRECTORIES = new Set([
+  "fixtures", "fixture", "__fixtures__", "__snapshots__", "snapshots", "generated",
+  "__generated__", "testdata", "test-data", "__mocks__",
+]);
+
+// Knowledge-pack input additionally skips generated, fixture, and snapshot files.
+export function isPackableFile(relative) {
+  const parts = String(relative).split(/[\\/]/);
+  const base = parts.at(-1).toLowerCase();
+  return isSearchableFile(relative) &&
+    !parts.slice(0, -1).some((part) => GENERATED_DIRECTORIES.has(part.toLowerCase())) &&
+    !/\.(?:snap|map)$|\.d\.ts$|[._-]generated\.|\.g\.[a-z]+$|\.pb\.go$|_pb2\.py$/i.test(base);
 }
 
 function queryTerms(query) {
@@ -32,7 +60,7 @@ function queryTerms(query) {
     .slice(0, 16);
 }
 
-async function collectFiles(root, { maxFiles = 2_500 } = {}) {
+export async function collectFiles(root, { maxFiles = 2_500 } = {}) {
   const files = [];
   const queue = [root];
   while (queue.length && files.length < maxFiles) {
@@ -45,7 +73,7 @@ async function collectFiles(root, { maxFiles = 2_500 } = {}) {
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink() || isSensitive(entry.name)) continue;
       const absolute = path.join(directory, entry.name);
       const relative = path.relative(root, absolute);
       if (entry.isDirectory()) {

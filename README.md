@@ -103,6 +103,12 @@ After observing at least one other participant, the agent leaves automatically i
 
 Omit `--headless` while debugging Meet automation. Headless mode is recommended for longer calls because it avoids rendering an unnecessary meeting window.
 
+### Meeting chat
+
+With OpenAI Realtime or Grok Voice, explicitly ask the agent to post links, commands, file paths, code, or summaries: “Атлас, скинь ссылку в чат” or “Atlas, post the command in chat.” The `send_chat_message` tool posts the requested content and the agent briefly confirms aloud. Messages are sanitized, capped at 2,000 characters per tool call, and split into consecutive chat messages when needed. Host-disabled chat is reported in the log.
+
+Set `MEETING_AGENT_CHAT_MIRROR=true` (`1` or `yes` also enables it), or pass `--chat-mirror`, to mirror played OpenAI/Grok speech as `<AgentName>: <text>`. Mirroring defaults to off; `--no-chat-mirror` overrides the environment. Held answers appear after release and playback; dropped, cancelled, and silent answers are skipped. An addressed stop posts the available partial transcript with “ …”.
+
 ### Fixed-page Notion notes
 
 Notion notes are a separate capability from repository prototype writes. Create a Notion integration that can access only the intended meeting page, keep its runtime token in 1Password, and inject it only for this process. The bridge deliberately ignores `MEETING_AGENT_NOTION_TOKEN` from repository-local `.env` files.
@@ -145,6 +151,23 @@ npm run assistant -- harness-check --harness hermes --workspace /path/to/reposit
 Codex and Hermes have been exercised end to end by the project readiness command. Claude Code, Cursor, and Pi use their supported JSON/session interfaces; availability still depends on the local organization, subscription, or API credentials.
 
 The generic adapter is intentionally low-level. It never invokes a shell, but the operator-supplied executable owns its own sandbox, credentials, and permission enforcement. Treat it as trusted local code.
+
+## Fast project answers
+
+Build a cached project knowledge pack before the call (requires a signed-in Claude CLI):
+
+```bash
+npm run index -- --workspace /path/to/repository
+```
+
+The pack is a concise repository overview saved under `data/project-index/`. At startup, the bridge loads up to 30,000 characters into the voice instructions so overview questions can be answered directly. OpenAI and Grok voice sessions also get `search_code`, a fast local text search returning `path:line: text` matches for specific names, files, and endpoints. Deep analysis and debugging go to `ask_agent`, with a short spoken filler in the participant's language before the slower call.
+
+The harness prewarms privately in the background while Meet joins: it loads repository context and replies `READY`, which is never spoken or added to the public transcript. Harness questions wait for prewarm, then reuse that session. A prewarm failure only logs a warning. Native Codex voice connects after prewarm finishes to keep the warmup private; Meet admission continues in parallel.
+
+Startup prints the pack path and size, or a suggestion to run `npm run index`. Missing or stale packs do not prevent startup. A changed Git HEAD marks the pack stale; rebuild with the same command, or add `--force` after uncommitted changes.
+
+For OpenAI/Grok turn taking, set `MEETING_AGENT_NAME_ALIASES` to comma-separated spoken spellings, for example `Атлас,Атласе` for `Atlas`. If an answer becomes ready while others are speaking, the agent raises its hand and holds the audio. Invite it with `<Name>, answer`, `<Name>, отвечай`, or `<Name>, відповідай`. Interrupt it with `<Name>, stop`, `<Name>, стоп`, or `<Name>, зачекай`; ordinary background speech does not interrupt playback.
+OpenAI/Grok use `stay_silent` for quiet turns; output is checked for spoken silence markers before playback or a hand raise, with a 400 ms audio / 600 ms wall-time fallback when transcripts lag (operator speech bypasses this check).
 
 ## Private sidebar
 
