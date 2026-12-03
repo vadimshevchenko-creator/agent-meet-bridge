@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ClaudeCodeHarness } from "../src/harnesses/claude-code-harness.mjs";
+import { ClaudeCodeHarness, SECRET_DENY_RULES } from "../src/harnesses/claude-code-harness.mjs";
 import { CursorHarness } from "../src/harnesses/cursor-harness.mjs";
 import { HermesHarness } from "../src/harnesses/hermes-harness.mjs";
 import { GenericCliHarness } from "../src/harnesses/generic-cli-harness.mjs";
@@ -125,6 +125,29 @@ test("Claude Code preserves one session and constrains read-only tools", async (
   assert.ok(calls[0].args.includes("dontAsk"));
   assert.ok(calls[0].args.includes("Read,Glob,Grep,WebSearch,WebFetch"));
   assert.deepEqual(calls[0].args.slice(-2), ["--", "Inspect this"]);
+});
+
+test("Claude denies credential files, MCP servers and hooks on read and write turns", async () => {
+  const calls = [];
+  const runner = async (request) => {
+    calls.push(request);
+    return { stdout: JSON.stringify({ result: "ok", session_id: "claude-session-1" }), stderr: "", code: 0 };
+  };
+  const harness = new ClaudeCodeHarness({ workspace: "/tmp/workspace", allowWrites: true, runner });
+  await harness.start({ instructions: "Meeting role" });
+  await harness.ask({ prompt: "Read turn", allowWrites: false });
+  await harness.ask({ prompt: "Write turn", allowWrites: true });
+  for (const { args } of calls) {
+    assert.ok(args.includes("--strict-mcp-config"));
+    assert.ok(!args.includes("--mcp-config"));
+    const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
+    assert.equal(settings.disableAllHooks, true);
+    assert.deepEqual(args[args.indexOf("--disallowedTools") + 1].split(","), SECRET_DENY_RULES);
+    assert.equal(args.at(-2), "--");
+  }
+  for (const rule of ["Read(//**/.env*)", "Read(//**/*.tfvars.json)", "Read(//**/*.pem)", "Read(//**/*.key)", "Read(~/.ssh/**)"]) {
+    assert.ok(SECRET_DENY_RULES.includes(rule), rule);
+  }
 });
 
 test("Cursor uses Ask mode unless a private prototype turn is authorized", async () => {

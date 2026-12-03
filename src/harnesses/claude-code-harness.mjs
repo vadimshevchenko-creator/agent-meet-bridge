@@ -3,6 +3,26 @@ import { commandExists, runProcess } from "./process-runner.mjs";
 
 const READ_TOOLS = "Read,Glob,Grep,WebSearch,WebFetch";
 
+// Credential files stay unreadable even if the prompt is ignored. Narrower than
+// isSensitive() so source such as token.service.ts can still be discussed.
+const SECRET_FILES = [
+  ".env*", "*.env", ".npmrc", ".netrc", ".pypirc", ".pgpass", ".git-credentials",
+  ".vault-token", ".s3cfg", ".boto", ".yarnrc.yml", "*.ppk",
+  "*.pem", "*.key", "*.p8", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.tfstate", "*.tfstate.*", "*.tfvars", "*.tfvars.json",
+  "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials", "credentials.json", "credentials.y*ml",
+  "secret.json", "secrets.json", "secret.y*ml", "secrets.y*ml", "secrets.toml",
+  "*service-account*.json", "*service_account*.json", "*serviceAccount*.json",
+];
+const SECRET_DIRECTORIES = [
+  "~/.ssh", "~/.aws", "~/.azure", "~/.gnupg", "~/.kube", "~/.docker", "~/.config", "~/.claude", "~/.codex",
+];
+export const SECRET_DENY_RULES = [
+  ...SECRET_FILES.map((name) => `Read(//**/${name})`),
+  ...SECRET_DIRECTORIES.map((directory) => `Read(${directory}/**)`),
+];
+// Hooks may rewrite tool input, so meeting turns run without them.
+const SAFETY_SETTINGS = JSON.stringify({ disableAllHooks: true });
+
 export class ClaudeCodeHarness {
   constructor({
     command = "claude",
@@ -46,6 +66,9 @@ export class ClaudeCodeHarness {
     if (this.model) args.push("--model", this.model);
     if (this.maxBudgetUsd !== undefined) args.push("--max-budget-usd", String(this.maxBudgetUsd));
     if (this.instructions && !this.started) args.push("--append-system-prompt", this.instructions);
+    // MCP servers bring their own file access, outside the deny rules. Denies go
+    // through --disallowedTools because managed policy can ignore --settings rules.
+    args.push("--disallowedTools", SECRET_DENY_RULES.join(","), "--settings", SAFETY_SETTINGS, "--strict-mcp-config");
     if (writeTurn) {
       args.push("--permission-mode", "acceptEdits");
     } else {

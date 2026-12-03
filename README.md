@@ -267,6 +267,7 @@ Codex uses app-server JSON-RPC. Claude Code uses its noninteractive JSON and dur
 - Use a dedicated Google account and Chrome profile.
 - Cookies, transcripts, audio, model weights, compiled helpers, and `.env` stay under ignored local paths.
 - Harness turns are read-only by default. Each local harness still inherits whatever files and credentials its own CLI can read; use an isolated workspace and review that CLI's configuration. Cursor uses Ask mode for read turns. Hermes read-only turns use safe mode because its one-shot mode bypasses tool approvals.
+- Claude Code turns deny reads of common credential files (`.env*`, private keys, cloud and SSH directories) and run without MCP servers or user and project hooks; organization-managed hooks still apply. Secrets embedded in ordinary source files are not covered, and private `Prototype` write turns may still use shell commands.
 - Spoken requests cannot authorize workspace writes.
 - `--allow-writes` applies only to an explicitly private `Prototype` request.
 - `--notion-notes` is independent of `--allow-writes` and requires one fixed `--notion-page-id` plus a stable operator-supplied `--notion-meeting-id`; scope the integration itself to that page.
