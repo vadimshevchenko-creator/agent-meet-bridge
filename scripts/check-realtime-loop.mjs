@@ -48,6 +48,10 @@ server.on("connection", (socket, request) => {
           call_id: "loopback-call",
           arguments: JSON.stringify({ question: "Inspect the repository status.", desired_action: "analyze" }),
         }));
+        socket.send(JSON.stringify({
+          type: "response.done",
+          response: { id: "tool-response", output: [{ type: "function_call", call_id: "loopback-call" }] },
+        }));
         return;
       }
       if (event.type === "conversation.item.create" && event.item?.type === "function_call_output") {
@@ -55,7 +59,7 @@ server.on("connection", (socket, request) => {
         return;
       }
       if (event.type === "response.create" && toolOutput) {
-        socket.send(JSON.stringify({ type: "response.created", response: { id: "spoken-response" } }));
+        socket.send(JSON.stringify({ type: "response.created", response: { id: "spoken-response", metadata: event.response?.metadata } }));
         socket.send(JSON.stringify({
           type: "response.output_audio.delta",
           delta: Buffer.from([1, 2, 3, 4]).toString("base64"),
@@ -64,7 +68,7 @@ server.on("connection", (socket, request) => {
           type: "response.output_audio_transcript.done",
           transcript: "The repository is ready.",
         }));
-        socket.send(JSON.stringify({ type: "response.done", response: { id: "spoken-response" } }));
+        socket.send(JSON.stringify({ type: "response.done", response: { id: "spoken-response", metadata: event.response?.metadata } }));
       }
     } catch (error) {
       rejectFinished(error);

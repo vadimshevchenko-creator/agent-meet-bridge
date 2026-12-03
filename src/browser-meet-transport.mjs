@@ -116,9 +116,14 @@ function isKnownMeetChromeCaption(speaker, text) {
   );
 }
 
-function captionControlStateFromSnapshot({ ariaLabel = "", title = "", text = "" } = {}) {
+function captionControlStateFromSnapshot({ ariaLabel = "", title = "", text = "", ariaHaspopup = "", ariaPressed = "" } = {}) {
   const label = `${ariaLabel} ${title}`.replace(/\s+/g, " ").trim();
   const token = String(text).replace(/\s+/g, " ").trim().toLowerCase();
+  const popupLabel = /^(?:captions (?:&|and) translation|субтитри й переклад|субтитры и перевод)$/iu;
+  if ([ariaLabel, title].some(value => popupLabel.test(value.trim())) || token === "translate_cc") {
+    return ariaPressed === "true" ? "on" : "popup-opener";
+  }
+  if (/settings|налаштуван|настройк|translation|переклад|перевод/iu.test(label)) return null;
   const turnOn = [
     /\bturn on captions\b/i,
     /\bshow captions\b/i,
@@ -128,16 +133,17 @@ function captionControlStateFromSnapshot({ ariaLabel = "", title = "", text = ""
     /показать субтитры/iu,
   ];
   const turnOff = [
-    /\bturn off captions\b/i,
+    /\bturn off (?:live )?captions\b/i,
     /\bhide captions\b/i,
-    /вимкнути субтитри/iu,
+    /вимкнути (?:живі )?субтитри/iu,
     /сховати субтитри/iu,
     /отключить субтитры/iu,
+    /выключить субтитры/iu,
     /скрыть субтитры/iu,
   ];
 
   if (turnOff.some((pattern) => pattern.test(label))) return "on";
-  if (turnOn.some((pattern) => pattern.test(label))) return "off";
+  if (turnOn.some((pattern) => pattern.test(label))) return ariaPressed === "true" ? "on" : ariaHaspopup === "dialog" ? "popup-opener" : "off";
   if (/^closed_caption_off$/i.test(token)) return "off";
   if (/^closed_caption$/i.test(token)) return "on";
   return null;
@@ -147,7 +153,21 @@ function isCaptionSpeechText(value) {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   if (!text || text.length > 400 || !/[\p{L}\p{N}]/u.test(text)) return false;
   if (/^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/i.test(text)) return false;
+  if (/^(?:language|format_size|circle|settings|keep|computer_arrow_up|mood|translate_cc|back_hand|apps|closed_caption_off|translate_spark|arrow_downward)(?:\s*[:：]|(?=[А-ЯІЇЄҐа-яіїєґ])|$)/u.test(text)) return false;
+  if (/^(?:Керування зустріччю|Почати чат з усіма|Інструменти для проведення зустрічей)(?::|$)/iu.test(text)) return false;
+  if (/^(?:Камеру вимкнено\.|Відкрито панель |Щоб відкрити панель,)/iu.test(text)) return false;
+  if (/^(?:Надішліть повідомлення|Надіслати повідомлення|Перейти вниз|Перейти до найновіших субтитрів|Jump to bottom|Прокрутить вниз|Англійська|БЕТА-ВЕРСІЯ|Розмір шрифту|Колір шрифту|Відкрити налаштування субтитрів|Закріпити повідомлення|Показати екран|Надіслати реакцію|Субтитри й переклад|Увімкнути субтитри|Перекладати мовлення|Підняти руку(?:\s*\([^)]*\))?)$/iu.test(text)) return false;
   return !/^(?:settings|mic|camera|people|chat|captions?|more|close|expand|collapse)$/i.test(text);
+}
+
+// Keep this self-contained: it is also injected into the Meet page.
+function captionRegionForNode(node) {
+  const element = node?.nodeType === 3 ? node.parentElement : node;
+  if (!element?.closest) return null;
+  const region = element.closest('[role="region"]');
+  if (!region || !/^(?:Субтитри|Captions|Субтитры)$/iu.test(region.getAttribute("aria-label")?.trim() ?? "")) return null;
+  if (element.closest('button, [role="button"], [role="tooltip"], [role="dialog"], [role="menu"], [role="listbox"], [role="complementary"], [role="status"], [role="alert"], [aria-live], [aria-hidden="true"], .material-icons, .google-symbols')) return null;
+  return region;
 }
 
 function captionHealthFromSnapshot({
@@ -171,6 +191,55 @@ function captionHealthFromSnapshot({
     return { code: "failed-extraction", message: "Meet DOM text changed but no speech caption was extracted" };
   }
   return { code: "missing-captions", message: "audio is audible but Meet has not rendered caption text" };
+}
+
+export function audioHealthFromSnapshot({ contextState, audioFrames = 0, audibleFrames = 0 } = {}) {
+  if (contextState && contextState !== "running") return { code: "suspended-audio", message: `audio context is ${contextState}` };
+  if (!audioFrames) return { code: "missing-audio", message: "no remote PCM frames" };
+  if (!audibleFrames) return { code: "silent-audio", message: "remote PCM frames are silent" };
+  return { code: "healthy-audio", message: "remote PCM is audible" };
+}
+
+// Shared by the worklet, its fallback, and unit tests. Choose one capture path
+// per render quantum so duplicate taps cannot double the meeting's volume.
+export function selectAudioChannel(channels) {
+  let selected = -1, energy = 0;
+  channels.forEach((samples, index) => {
+    let sum = 0;
+    for (const value of samples ?? []) if (Number.isFinite(value)) sum += value * value;
+    const mean = sum / (samples?.length || 1);
+    if (mean > energy) { energy = mean; selected = index; }
+  });
+  return selected;
+}
+
+export class AudioSourcePcmFramer {
+  constructor(emit) {
+    this.emit = emit;
+    this.frame = new Int16Array(4800);
+    this.offset = 0;
+    this.peaks = [0, 0, 0];
+    this.selectedSamples = [0, 0, 0];
+  }
+  process(channels) {
+    const selected = selectAudioChannel(channels);
+    const length = channels.find(samples => samples?.length)?.length ?? 128;
+    for (let i = 0; i < length; i += 1) {
+      channels.forEach((samples, index) => {
+        const value = Number.isFinite(samples?.[i]) ? samples[i] : 0;
+        this.peaks[index] = Math.max(this.peaks[index], Math.min(32768, Math.round(Math.abs(value) * 32768)));
+      });
+      const value = Math.max(-1, Math.min(1, channels[selected]?.[i] || 0));
+      this.frame[this.offset++] = Math.round(value * (value < 0 ? 32768 : 32767));
+      if (selected >= 0) this.selectedSamples[selected] += 1;
+      if (this.offset !== this.frame.length) continue;
+      this.emit({ buffer: this.frame.buffer, peaks: this.peaks, selectedSamples: this.selectedSamples });
+      this.frame = new Int16Array(4800);
+      this.offset = 0;
+      this.peaks = [0, 0, 0];
+      this.selectedSamples = [0, 0, 0];
+    }
+  }
 }
 
 function captionCandidateOnSpeakerChange(pendingCandidate, nextSpeaker) {
@@ -200,26 +269,258 @@ const AUDIO_BRIDGE_SCRIPT = String.raw`
   window.__meetingAgentBridgeInstalled = true;
 
   const SAMPLE_RATE = 48000;
-  const FRAME_SAMPLES = 4800;
   const nativeGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
   let context;
   let fakeMicrophone;
   let playbackGain;
   let playbackCursor = 0;
-  let captureBus;
+  let captureBuses;
+  let captureReady;
   let captureProcessor;
   let captureSink;
-  let captureFrame = new Int16Array(FRAME_SAMPLES);
-  let captureOffset = 0;
   const playbackSources = new Set();
   const attachedTrackIds = new Set();
   const remoteSources = new Map();
+  const decodingElements = new WeakSet();
+  const mediaSources = new WeakMap();
+  const pageMediaSources = new WeakMap();
+  const elementStreams = new WeakMap();
+  const destinationTaps = new WeakMap();
+  const sourceKinds = ["track", "destination-tap", "media-element"];
+  const sourceStats = sourceKinds.map(kind => ({ kind, peak: 0, selectedSamples: 0 }));
+  const ownTrackIds = new Set();
+  const excludedNodes = new WeakSet();
+  const downstream = new WeakMap();
+  const destinationRoutes = new WeakMap();
+  const nativeConnect = AudioNode.prototype.connect;
+  const nativeDisconnect = AudioNode.prototype.disconnect;
+  const nativeMediaSource = AudioContext.prototype.createMediaElementSource;
+  let audioFrames = 0;
+  let audibleFrames = 0;
+  let peak = 0;
+  let graphReady;
+
+  const isOwnStream = stream => stream?.getAudioTracks?.().some(track => ownTrackIds.has(track.id));
+  const trackClone = MediaStreamTrack.prototype.clone;
+  MediaStreamTrack.prototype.clone = function() {
+    const cloned = trackClone.call(this);
+    if (ownTrackIds.has(this.id)) ownTrackIds.add(cloned.id);
+    return cloned;
+  };
+  const streamClone = MediaStream.prototype.clone;
+  MediaStream.prototype.clone = function() {
+    const cloned = streamClone.call(this);
+    if (isOwnStream(this)) cloned.getAudioTracks().forEach(track => ownTrackIds.add(track.id));
+    return cloned;
+  };
+
+  function excludeNode(node) {
+    if (excludedNodes.has(node)) return;
+    excludedNodes.add(node);
+    node.stream?.getAudioTracks().forEach(track => ownTrackIds.add(track.id));
+    const tap = destinationTaps.get(node.context);
+    for (const output of destinationRoutes.get(node) ?? []) {
+      try { nativeDisconnect.call(node, tap.input, output); } catch {}
+      nativeConnect.call(node, tap.silent, output);
+    }
+    for (const target of downstream.get(node) ?? []) excludeNode(target);
+  }
+
+  const streamSource = AudioContext.prototype.createMediaStreamSource;
+  AudioContext.prototype.createMediaStreamSource = function(stream) {
+    const node = streamSource.call(this, stream);
+    if (isOwnStream(stream)) excludeNode(node);
+    return node;
+  };
+  function pageMediaSource(audioContext, element, create) {
+    const owned = mediaSources.get(element);
+    let node;
+    if (owned && !pageMediaSources.has(element)) {
+      // WebAudio binds an element only once. If Meet claims it after play(),
+      // hand its signal across contexts instead of throwing InvalidStateError.
+      const handoff = context.createMediaStreamDestination();
+      owned.disconnect();
+      owned.connect(handoff);
+      node = audioContext.createMediaStreamSource(handoff.stream);
+      Object.defineProperty(node, "mediaElement", { value: element });
+    } else node = create();
+    pageMediaSources.set(element, node);
+    if (isOwnStream(element.srcObject)) excludeNode(node);
+    return node;
+  }
+  AudioContext.prototype.createMediaElementSource = function(element) {
+    return pageMediaSource(this, element, () => nativeMediaSource.call(this, element));
+  };
+
+  // Meet can use constructors instead of the equivalent context factories.
+  for (const name of ["MediaElementAudioSourceNode", "MediaStreamAudioSourceNode", "MediaStreamTrackAudioSourceNode"]) {
+    const Native = window[name];
+    if (!Native) continue;
+    window[name] = new Proxy(Native, {
+      construct(Target, args, NewTarget) {
+        const [audioContext, options = {}] = args;
+        const create = () => Reflect.construct(Target, args, NewTarget);
+        if (name === "MediaElementAudioSourceNode") return pageMediaSource(audioContext, options.mediaElement, create);
+        const node = create();
+        if (isOwnStream(options.mediaStream) || ownTrackIds.has(options.mediaStreamTrack?.id)) excludeNode(node);
+        return node;
+      },
+    });
+  }
+
+  function tapElementStream(element) {
+    const stream = element.srcObject;
+    const previous = elementStreams.get(element);
+    if (previous?.stream === stream) return;
+    previous?.source?.disconnect();
+    elementStreams.delete(element);
+    if (!(stream instanceof MediaStream) || isOwnStream(stream) || decodingElements.has(element)) return;
+    const entry = { stream, source: null, pending: false };
+    elementStreams.set(element, entry);
+    const attach = async () => {
+      if (!stream.getAudioTracks().length || entry.source || entry.pending || elementStreams.get(element) !== entry) return;
+      entry.pending = true;
+      try {
+        const source = await attachCaptureStream(stream, "media-element");
+        if (elementStreams.get(element) !== entry || isOwnStream(element.srcObject)) source.disconnect();
+        else entry.source = source;
+      } finally { entry.pending = false; }
+    };
+    stream.addEventListener("addtrack", () => void attach().catch(() => {}));
+    void attach().catch(() => {});
+  }
+
+  // srcObject is a property, not a DOM attribute. Watch swaps synchronously so
+  // an element reused for the synthetic microphone cannot feed TTS into capture.
+  const srcObjectProperty = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "srcObject");
+  Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+    ...srcObjectProperty,
+    set(stream) {
+      srcObjectProperty.set.call(this, stream);
+      if (decodingElements.has(this)) return;
+      tapElementStream(this);
+      if (mediaSources.has(this) || pageMediaSources.has(this) || isOwnStream(stream)) silenceMediaElement(this);
+      else { this.muted = true; this.volume = 0; }
+    },
+  });
+
+  function destinationTap(audioContext) {
+    let tap = destinationTaps.get(audioContext);
+    if (tap) return tap;
+    const input = audioContext.createGain();
+    const silent = audioContext.createGain();
+    silent.gain.value = 0;
+    const destination = audioContext.createMediaStreamDestination();
+    nativeConnect.call(input, destination);
+    nativeConnect.call(input, silent);
+    nativeConnect.call(silent, audioContext.destination);
+    tap = { input, silent, destination };
+    destinationTaps.set(audioContext, tap);
+    // MediaStreamAudioSourceNode resamples the foreign context into our 48 kHz clock.
+    void attachCaptureStream(destination.stream, "destination-tap").then(source => {
+      if (audioContext.state === "closed") { source.disconnect(); return; }
+      audioContext.addEventListener("statechange", () => {
+        if (audioContext.state === "closed") source.disconnect();
+      });
+    }).catch(error => console.warn("[meeting-agent] destination tap failed: " + error.message));
+    return tap;
+  }
+
+  AudioNode.prototype.connect = function(destination, ...args) {
+    if (this.context !== context && destination === this.context.destination && this.context.createMediaStreamDestination) {
+      const tap = destinationTap(this.context);
+      nativeConnect.call(this, excludedNodes.has(this) ? tap.silent : tap.input, ...args);
+      let routes = destinationRoutes.get(this);
+      if (!routes) destinationRoutes.set(this, routes = new Set());
+      routes.add(args[0] ?? 0);
+      return destination;
+    }
+    const result = nativeConnect.call(this, destination, ...args);
+    if (this.context !== context && destination instanceof AudioNode) {
+      let targets = downstream.get(this);
+      if (!targets) downstream.set(this, targets = new Set());
+      targets.add(destination);
+      if (excludedNodes.has(this)) excludeNode(destination);
+    }
+    return result;
+  };
+  AudioNode.prototype.disconnect = function(...args) {
+    const original = args[0];
+    const tap = destinationTaps.get(this.context);
+    if (this.context !== context && original === this.context.destination && tap) {
+      args[0] = excludedNodes.has(this) ? tap.silent : tap.input;
+    }
+    const result = nativeDisconnect.apply(this, args);
+    const routes = destinationRoutes.get(this);
+    if (!args.length) { routes?.clear(); downstream.delete(this); }
+    else if (typeof original === "number") routes?.delete(original);
+    else if (original === this.context.destination) {
+      if (args.length > 1) routes?.delete(args[1]); else routes?.clear();
+    } else downstream.get(this)?.delete(original);
+    return result;
+  };
 
   function silenceMediaElement(element) {
     if (!(element instanceof HTMLMediaElement)) return;
-    if (!element.muted) element.muted = true;
+    if (!decodingElements.has(element) && (element.srcObject || element.currentSrc || element.src)) {
+      tapElementStream(element);
+      if (!isOwnStream(element.srcObject)) {
+        const pageSource = pageMediaSources.get(element);
+        if (pageSource) {
+          // The page owns the source; its destination connections are already tapped.
+          if (element.muted) element.muted = false;
+          if (element.volume === 0) element.volume = 1;
+          return;
+        }
+        try {
+          let source = mediaSources.get(element);
+          if (!source) {
+            void ensureAudioGraph();
+            source = nativeMediaSource.call(context, element);
+            mediaSources.set(element, source);
+            nativeConnect.call(source, captureSink);
+            void ensureCaptureGraph().then(() => {
+              if (!isOwnStream(element.srcObject)) source.connect(captureBuses[2]);
+            }).catch(error => console.warn("[meeting-agent] media tap failed: " + error.message));
+          }
+          // Output was rerouted synchronously. Silence is after the tap, never at the element.
+          if (element.muted) element.muted = false;
+          if (element.volume === 0) element.volume = 1;
+          return;
+        } catch (error) {
+          // A source constructed outside the factory can already own this element.
+          // Keep it silent; captureStream can still work in browsers that capture pre-volume.
+          if (!mediaSources.has(element) && element.captureStream) {
+            mediaSources.set(element, null);
+            try {
+              const stream = element.captureStream();
+              const attach = () => {
+                if (!stream.getAudioTracks().length) return;
+                stream.removeEventListener("addtrack", attach);
+                void attachCaptureStream(stream, "media-element").catch(() => {});
+              };
+              stream.addEventListener("addtrack", attach);
+              attach();
+            } catch {}
+          }
+        }
+      } else {
+        mediaSources.get(element)?.disconnect();
+        const pageSource = pageMediaSources.get(element);
+        if (pageSource) excludeNode(pageSource);
+      }
+    }
     if (element.volume !== 0) element.volume = 0;
+    // Keep our remote-stream consumers decoding. Their volume is zero before
+    // srcObject/play, so this exception can never route sound to host speakers.
+    if (!decodingElements.has(element) && !element.muted) element.muted = true;
   }
+
+  const nativePlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function(...args) {
+    silenceMediaElement(this);
+    return nativePlay.apply(this, args);
+  };
 
   function silenceMediaTree(root) {
     if (root instanceof HTMLMediaElement) silenceMediaElement(root);
@@ -259,76 +560,142 @@ const AUDIO_BRIDGE_SCRIPT = String.raw`
 
   async function ensureAudioGraph() {
     if (context) {
-      if (context.state === "suspended") await context.resume().catch(() => {});
+      await graphReady;
+      if (context.state !== "running" && context.state !== "closed") await context.resume().catch(() => {});
       return;
     }
     context = new AudioContext({ sampleRate: SAMPLE_RATE });
-    if (context.state === "suspended") await context.resume().catch(() => {});
+    captureSink = context.createGain();
+    captureSink.gain.value = 0;
+    captureSink.connect(context.destination);
     fakeMicrophone = context.createMediaStreamDestination();
+    fakeMicrophone.stream.getAudioTracks().forEach(track => ownTrackIds.add(track.id));
     playbackGain = context.createGain();
     playbackGain.connect(fakeMicrophone);
-    playbackCursor = context.currentTime;
-    window.__meetingAgentSampleRate = context.sampleRate;
-    console.info("[meeting-agent] audio graph ready at " + context.sampleRate + " Hz");
+    graphReady = (async () => {
+      if (context.state !== "running") await context.resume().catch(() => {});
+      playbackCursor = context.currentTime;
+      window.__meetingAgentSampleRate = context.sampleRate;
+      console.info("[meeting-agent] audio graph ready at " + context.sampleRate + " Hz");
+    })();
+    await graphReady;
   }
 
-  async function attachRemoteTrack(track) {
-    if (!track || track.kind !== "audio" || attachedTrackIds.has(track.id)) return;
+  function capturePcm(bytes) {
+    const samples = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
+    let framePeak = 0;
+    for (const sample of samples) framePeak = Math.max(framePeak, Math.abs(sample));
+    audioFrames += 1;
+    if (framePeak >= 256) audibleFrames += 1;
+    peak = Math.max(peak, framePeak);
+    window.__meetingAgentAudioIn?.(bytesToBase64(bytes));
+  }
+
+  window.__meetingAgentAudioDiagnostics = (reset = false) => {
+    const snapshot = {
+      contextState: context?.state ?? "not-created", sampleRate: context?.sampleRate ?? null,
+      audioFrames, audibleFrames, peak,
+      sources: sourceStats.map(stats => ({ ...stats })),
+      tracks: [...remoteSources.values()].map(({ track, decoder }) => ({
+        idSuffix: track.id.slice(-8), muted: track.muted, enabled: track.enabled, readyState: track.readyState,
+        decoderMuted: decoder.muted, decoderVolume: decoder.volume, decoderPaused: decoder.paused,
+      })),
+    };
+    // Counters describe this diagnostic interval, not the whole meeting.
+    if (reset) {
+      audioFrames = 0; audibleFrames = 0; peak = 0;
+      sourceStats.forEach(stats => { stats.peak = 0; stats.selectedSamples = 0; });
+    }
+    if (context && context.state !== "running" && context.state !== "closed") void ensureAudioGraph();
+    return snapshot;
+  };
+
+  async function ensureCaptureGraph() {
     await ensureAudioGraph();
-    if (!captureBus) {
-      captureBus = context.createGain();
-      captureBus.gain.value = 1;
-      captureSink = context.createGain();
-      captureSink.gain.value = 0;
-      captureSink.connect(context.destination);
+    if (captureReady) return captureReady;
+    captureReady = (async () => {
+      captureBuses = sourceKinds.map(() => {
+        const bus = context.createGain();
+        bus.channelCount = 1;
+        bus.channelCountMode = "explicit";
+        return bus;
+      });
+      const consume = ({ buffer, peaks, selectedSamples }) => {
+        sourceStats.forEach((stats, index) => {
+          stats.peak = Math.max(stats.peak, peaks[index]);
+          stats.selectedSamples += selectedSamples[index];
+        });
+        capturePcm(new Uint8Array(buffer));
+      };
+      const selectAudioChannel = ${selectAudioChannel.toString()};
+      const AudioSourcePcmFramer = ${AudioSourcePcmFramer.toString()};
       try {
-        const workletSource = 'class MeetingAgentPcmProcessor extends AudioWorkletProcessor {' +
-          'constructor(){super();this.frame=new Int16Array(4800);this.offset=0;}' +
-          'process(inputs){const samples=inputs[0]&&inputs[0][0];if(!samples)return true;' +
-          'for(let i=0;i<samples.length;i++){const value=Math.max(-1,Math.min(1,samples[i]));' +
-          'this.frame[this.offset++]=value<0?Math.round(value*32768):Math.round(value*32767);' +
-          'if(this.offset===4800){this.port.postMessage(this.frame.buffer,[this.frame.buffer]);' +
-          'this.frame=new Int16Array(4800);this.offset=0;}}return true;}}' +
+        const workletSource = selectAudioChannel.toString() + '\n' + AudioSourcePcmFramer.toString() + '\n' +
+          'class MeetingAgentPcmProcessor extends AudioWorkletProcessor {' +
+          'constructor(){super();this.framer=new AudioSourcePcmFramer(data=>this.port.postMessage(data,[data.buffer]));}' +
+          'process(inputs){this.framer.process(inputs.map(input=>input[0]));return true;}}' +
           'registerProcessor("meeting-agent-pcm",MeetingAgentPcmProcessor);';
         const moduleUrl = URL.createObjectURL(new Blob([workletSource], { type: "text/javascript" }));
-        await context.audioWorklet.addModule(moduleUrl);
-        URL.revokeObjectURL(moduleUrl);
+        try { await context.audioWorklet.addModule(moduleUrl); }
+        finally { URL.revokeObjectURL(moduleUrl); }
         captureProcessor = new AudioWorkletNode(context, "meeting-agent-pcm", {
-          numberOfInputs: 1,
+          numberOfInputs: 3,
           numberOfOutputs: 1,
           outputChannelCount: [1],
         });
-        captureProcessor.port.onmessage = (event) => {
-          window.__meetingAgentAudioIn?.(bytesToBase64(new Uint8Array(event.data)));
-        };
+        captureProcessor.port.onmessage = event => consume(event.data);
+        captureBuses.forEach((bus, index) => bus.connect(captureProcessor, 0, index));
       } catch (error) {
         console.warn("[meeting-agent] AudioWorklet unavailable; using ScriptProcessor: " + error.message);
-        captureProcessor = context.createScriptProcessor(2048, 1, 1);
+        captureProcessor = context.createScriptProcessor(2048, 3, 1);
+        const merger = context.createChannelMerger(3);
+        captureBuses.forEach((bus, index) => bus.connect(merger, 0, index));
+        merger.connect(captureProcessor);
+        const framer = new AudioSourcePcmFramer(consume);
         captureProcessor.onaudioprocess = (event) => {
-          const samples = event.inputBuffer.getChannelData(0);
-          for (let index = 0; index < samples.length; index += 1) {
-            const clamped = Math.max(-1, Math.min(1, samples[index]));
-            captureFrame[captureOffset++] = clamped < 0
-              ? Math.round(clamped * 32768)
-              : Math.round(clamped * 32767);
-            if (captureOffset !== FRAME_SAMPLES) continue;
-            const bytes = new Uint8Array(captureFrame.buffer.slice(0));
-            window.__meetingAgentAudioIn?.(bytesToBase64(bytes));
-            captureFrame = new Int16Array(FRAME_SAMPLES);
-            captureOffset = 0;
-          }
+          framer.process(sourceKinds.map((_, index) => event.inputBuffer.getChannelData(index)));
         };
       }
-      captureBus.connect(captureProcessor);
       captureProcessor.connect(captureSink);
-    }
-    const source = context.createMediaStreamSource(new MediaStream([track]));
-    source.connect(captureBus);
-    remoteSources.set(track.id, source);
+    })();
+    return captureReady;
+  }
+
+  async function attachCaptureStream(stream, kind) {
+    await ensureCaptureGraph();
+    const source = context.createMediaStreamSource(stream);
+    if (!isOwnStream(stream)) source.connect(captureBuses[sourceKinds.indexOf(kind)]);
+    return source;
+  }
+
+  async function attachRemoteTrack(track) {
+    if (!track || track.kind !== "audio" || ownTrackIds.has(track.id) || attachedTrackIds.has(track.id)) return;
     attachedTrackIds.add(track.id);
+    await ensureCaptureGraph();
+    const stream = new MediaStream([track]);
+    // Chromium may deliver zeros to WebAudio for RTC tracks with no playing
+    // media consumer: https://issues.chromium.org/issues/40094084
+    const decoder = new Audio();
+    decodingElements.add(decoder);
+    decoder.volume = 0;
+    decoder.muted = false;
+    decoder.srcObject = stream;
+    decoder.addEventListener("volumechange", () => silenceMediaElement(decoder));
+    const startDecoder = () => {
+      void ensureAudioGraph();
+      decoder.play().catch(error => console.warn("[meeting-agent] remote decoder play failed: " + error.message));
+    };
+    startDecoder();
+    track.addEventListener("unmute", startDecoder);
+    const source = context.createMediaStreamSource(stream);
+    source.connect(captureBuses[0]);
+    remoteSources.set(track.id, { source, track, decoder });
     window.__meetingAgentPeerIn?.();
     track.addEventListener("ended", () => {
-      remoteSources.get(track.id)?.disconnect();
+      source.disconnect();
+      decoder.pause();
+      decoder.srcObject = null;
+      track.removeEventListener("unmute", startDecoder);
       remoteSources.delete(track.id);
       attachedTrackIds.delete(track.id);
     }, { once: true });
@@ -340,7 +707,12 @@ const AUDIO_BRIDGE_SCRIPT = String.raw`
     window.RTCPeerConnection = new Proxy(NativePeerConnection, {
       construct(Target, args, NewTarget) {
         const connection = Reflect.construct(Target, args, NewTarget);
-        connection.addEventListener("track", (event) => attachRemoteTrack(event.track));
+        connection.addEventListener("track", (event) => {
+          attachRemoteTrack(event.track).catch(error => {
+            attachedTrackIds.delete(event.track.id);
+            console.warn("[meeting-agent] remote capture failed: " + error.message);
+          });
+        });
         return connection;
       },
     });
@@ -378,6 +750,7 @@ const AUDIO_BRIDGE_SCRIPT = String.raw`
     const matchesExpectedSpeech = ${captionMatchesExpectedSpeech.toString()};
     const matchesMeetChromeCaption = ${isKnownMeetChromeCaption.toString()};
     const isSpeechText = ${isCaptionSpeechText.toString()};
+    const captionRegion = ${captionRegionForNode.toString()};
     const candidateOnSpeakerChange = ${captionCandidateOnSpeakerChange.toString()};
     const keyWasRecentlySent = ${captionKeyWasRecentlySent.toString()};
     window.__meetingAgentExpectedSpeech = window.__meetingAgentExpectedSpeech ?? [];
@@ -394,7 +767,7 @@ const AUDIO_BRIDGE_SCRIPT = String.raw`
       window.__meetingAgentCaptionStats.emittedCaptions += 1;
       window.__meetingAgentCaptionIn?.({ speaker: candidate.speaker, text: candidate.text });
     };
-    const inferSpeaker = (node, text) => {
+    const inferSpeaker = (node, text, region) => {
       let element = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
       for (let depth = 0; element && depth < 6; depth += 1, element = element.parentElement) {
         const lines = String(element.innerText ?? "")
@@ -404,15 +777,20 @@ const AUDIO_BRIDGE_SCRIPT = String.raw`
         const textIndex = lines.findIndex((line) => line === text || line.endsWith(text));
         if (textIndex > 0) {
           const speaker = lines[textIndex - 1];
-          if (speaker.length <= 80 && !ignoredCaptionText.test(speaker)) return speaker;
+          if (speaker.length <= 80 && isSpeechText(speaker) && !ignoredCaptionText.test(speaker)) return speaker;
         }
+        if (textIndex === 0 && lines.length > 1) return null; // Speaker label, not speech.
+        if (element === region) break;
       }
       return "Meeting";
     };
     const queueText = (rawText, node) => {
+      const region = captionRegion(node);
+      if (!region) return;
       const text = rawText?.replace(/\s+/g, " ").trim();
       window.__meetingAgentCaptionStats.observedTextNodes += 1;
-      const speaker = inferSpeaker(node, text);
+      const speaker = inferSpeaker(node, text, region);
+      if (speaker === null) return;
       const agentName = normalize(window.__meetingAgentDisplayName);
       const normalizedSpeaker = normalize(speaker);
       const escapedAgentName = agentName.replace(/[\\^$.*+?()[\\]{}|]/g, "\\$&");
@@ -462,7 +840,6 @@ const AUDIO_BRIDGE_SCRIPT = String.raw`
       if (keyWasRecentlySent(key, lastSent, lastSentAt, now, ${CAPTION_SENT_DEDUPE_WINDOW_MS})) return;
       if (key !== (lastCandidate?.key ?? "")) {
         lastCandidate = { key, speaker: candidateSpeaker, text: candidateText };
-        console.info("[meeting-agent] caption candidate: " + candidateSpeaker + ": " + candidateText.slice(-240));
       }
       clearTimeout(timer);
       timer = setTimeout(() => {
@@ -481,8 +858,15 @@ const AUDIO_BRIDGE_SCRIPT = String.raw`
         if (mutation.type === "characterData") candidates.push(mutation.target);
         for (const node of mutation.addedNodes) {
           if (node.nodeType === Node.TEXT_NODE) candidates.push(node);
-          else if (node.nodeType === Node.ELEMENT_NODE && node.childElementCount === 0) {
-            candidates.push(node);
+          else if (node.nodeType === Node.ELEMENT_NODE) {
+            // Added caption blocks may already contain the speaker and speech subtree.
+            const regions = node.matches('[role="region"]') || captionRegion(node)
+              ? [node] : [...node.querySelectorAll('[role="region"]')];
+            for (const root of regions) {
+              if (!captionRegion(root)) continue;
+              const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+              while (walker.nextNode()) candidates.push(walker.currentNode);
+            }
           }
         }
         for (const node of candidates) {
@@ -530,22 +914,22 @@ const AUDIO_BRIDGE_SCRIPT = String.raw`
 })();
 `;
 
-async function findCaptionControl(page, state) {
-  const controls = page.locator('button, [role="button"]');
+async function findCaptionControl(page, state, { dialog = false } = {}) {
+  const controls = page.locator(dialog ? '[role="dialog"] button, [role="dialog"] [role="button"]' : 'button, [role="button"]');
   const count = await controls.count();
-  let hiddenMatch = null;
   for (let index = 0; index < count; index += 1) {
     const control = controls.nth(index);
     const snapshot = await control.evaluate((element) => ({
       ariaLabel: element.getAttribute("aria-label") ?? "",
       title: element.getAttribute("data-tooltip") ?? element.getAttribute("title") ?? "",
       text: element.textContent ?? "",
+      ariaHaspopup: element.getAttribute("aria-haspopup") ?? "",
+      ariaPressed: element.getAttribute("aria-pressed") ?? "",
     })).catch(() => null);
     if (captionControlStateFromSnapshot(snapshot ?? {}) !== state) continue;
     if (await control.isVisible().catch(() => false)) return control;
-    hiddenMatch ??= control;
   }
-  return hiddenMatch;
+  return null;
 }
 
 export function handControlStateFromLabel(label) {
@@ -555,12 +939,79 @@ export function handControlStateFromLabel(label) {
   return null;
 }
 
+const CHAT_OPEN_LABEL = /^(?:chat(?: with everyone)?|(?:open|show) chat|start (?:a )?chat with everyone|in-call messages|messages|чат(?: з усіма(?: учасниками)?| для всіх| со всеми(?: участниками)?| для всех)?|(?:відкрити|почати) чат(?: з усіма)?|начать чат (?:со|с) всеми|открыть чат|повідомлення(?: під час дзвінка)?|сообщения(?: в чате)?)$/iu;
+const CHAT_CLOSE_LABEL = /^(?:close chat|закрити чат|закрыть чат)$/iu;
+const CHAT_COMPOSER_LABEL = /^(?:send a message(?: to everyone)?|надіслати повідомлення(?: всім)?|отправить сообщение(?: всем)?|повідомлення|сообщение)$/iu;
+const CHAT_PANEL_HEADING = /^(?:in-call messages|chat(?: with everyone)?|чат(?: під час зустрічі| з усіма| со всеми)?|повідомлення(?: під час дзвінка)?|сообщения(?: в чате)?)$/iu;
+const CHAT_UNSAFE_LABEL = /allow|дозволити|разрешить/iu;
+
+export function isHostOnlyChatHeading(heading) {
+  return /^(?:Повідомлення від організатора|Messages from the host|Сообщения от организатора)$/iu.test(String(heading ?? "").replace(/\s+/gu, " ").trim());
+}
+
+async function hasOpenChatPanel(page) {
+  const headings = page.locator('h1, h2, h3, [role="heading"], [role="complementary"], [role="dialog"], [role="region"]');
+  for (let index = 0, count = await headings.count(); index < count; index += 1) {
+    const heading = headings.nth(index);
+    if (!await heading.isVisible().catch(() => false)) continue;
+    const label = await heading.evaluate(element => element.getAttribute("aria-label") || element.textContent || "").catch(() => "");
+    if (isHostOnlyChatHeading(label) || CHAT_PANEL_HEADING.test(String(label).trim())) return true;
+  }
+  return false;
+}
+
+export function normalizeChatControlLabel(label) {
+  const clean = String(label ?? "").replace(/\s+/gu, " ").trim().replace(/\s*\([^)]*\)\s*$/u, "");
+  const stripGlyphs = text => text.replace(/^(?:(?:chat_bubble|forum|comment)\s*)+/iu, "")
+    .replace(/(?:\s*(?:chat_bubble|forum|comment))+$/iu, "").trim();
+  const base = stripGlyphs(clean);
+  // "chat" is both a glyph and a real label: prefer a complete semantic label.
+  const candidates = new Set([base]);
+  for (const candidate of candidates) {
+    if (CHAT_OPEN_LABEL.test(candidate) || CHAT_CLOSE_LABEL.test(candidate) || CHAT_COMPOSER_LABEL.test(candidate)) return candidate;
+    if (/^chat/iu.test(candidate)) candidates.add(stripGlyphs(candidate.slice(4)));
+    if (/chat$/iu.test(candidate)) candidates.add(stripGlyphs(candidate.slice(0, -4)));
+  }
+  return base;
+}
+
+export function isChatComposerLabel(label) {
+  return CHAT_COMPOSER_LABEL.test(normalizeChatControlLabel(label));
+}
+
 export function chatControlKindFromLabel(label) {
-  const clean = String(label ?? "").trim().replace(/\s*\([^)]*\)\s*$/u, "");
-  if (/^(?:chat(?: with everyone)?|чат(?: з усіма| со всеми)?)$/iu.test(clean)) return "open";
-  if (/^(?:send a message|надіслати повідомлення|отправить сообщение)$/iu.test(clean)) return "input";
+  const clean = normalizeChatControlLabel(label);
+  if (CHAT_OPEN_LABEL.test(clean)) return "open";
+  if (CHAT_COMPOSER_LABEL.test(clean)) return "input";
   if (/^(?:send|надіслати|отправить)$/iu.test(clean)) return "send";
   return null;
+}
+
+export function chatControlKindFromSnapshot({ labels = [], role = "", tagName = "", editable = false, panelHeadings = [], checked = null } = {}) {
+  if (checked !== null || /^(?:switch|checkbox|menuitemcheckbox|menuitemradio)$/iu.test(role) || labels.some(label => CHAT_UNSAFE_LABEL.test(label ?? ""))) return null;
+  const input = tagName === "TEXTAREA" || editable || role === "textbox";
+  if (input) {
+    if (labels.some(isChatComposerLabel)) return "input";
+    return tagName === "TEXTAREA" && panelHeadings.some(heading => CHAT_PANEL_HEADING.test(normalizeChatControlLabel(heading))) ? "input" : null;
+  }
+  if (labels.some(label => CHAT_CLOSE_LABEL.test(normalizeChatControlLabel(label)))) return "close";
+  if (labels.some(label => CHAT_OPEN_LABEL.test(normalizeChatControlLabel(label)))) return "open";
+  return labels.some(label => isChatComposerLabel(label) || chatControlKindFromLabel(label) === "send") ? "send" : null;
+}
+
+export function meetChatShortcut(platform = process.platform) {
+  return platform === "darwin" ? "Meta+Control+c" : "Control+Alt+c";
+}
+
+export function sanitizeChatDiagnosticLabels(snapshots = []) {
+  const labels = new Set();
+  for (const snapshot of snapshots) {
+    const label = String(snapshot?.ariaLabel || snapshot?.tooltip || snapshot?.title || "")
+      .replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, 40);
+    if (label) labels.add(label);
+    if (labels.size === 40) break;
+  }
+  return [...labels];
 }
 
 export function splitChatMessage(text, max = 500) {
@@ -583,26 +1034,99 @@ export function splitChatMessage(text, max = 500) {
   return messages;
 }
 
-async function findChatControl(page, kind) {
+async function chatControlSnapshot(control) {
+  return control.evaluate(element => {
+    const attributes = node => [node.getAttribute("aria-label"), node.getAttribute("data-tooltip"), node.getAttribute("title")];
+    const input = element.matches('textarea, [contenteditable="true"], [role="textbox"]');
+    const labels = [...attributes(element), element.getAttribute("placeholder")];
+    if (!input) {
+      labels.push(element.textContent);
+      const parent = element.parentElement?.closest('button, [role="button"]');
+      if (parent) labels.push(...attributes(parent));
+      for (const child of element.querySelectorAll('[aria-label], [role="button"]')) labels.push(...attributes(child));
+    }
+    const panel = input ? element.closest('[role="complementary"], [role="dialog"], [role="region"], [aria-label="Бічна панель"], [aria-label="Side panel"], [aria-label="Боковая панель"]') : null;
+    return {
+      labels, tagName: element.tagName, role: element.getAttribute("role") ?? "",
+      editable: element.isContentEditable, checked: element.getAttribute("aria-checked"),
+      jsname: element.getAttribute("jsname"), pressed: element.getAttribute("aria-pressed"),
+      panelHeadings: panel ? [...panel.querySelectorAll('h1, h2, h3, [role="heading"]')].map(heading => heading.textContent?.trim()) : [],
+    };
+  });
+}
+
+async function findChatControl(page, kind, { menu = false } = {}) {
   const controls = page.locator(kind === "input"
     ? 'textarea, [contenteditable="true"], [role="textbox"]'
-    : 'button, [role="button"]');
+    : menu ? '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]' : 'button, [role="button"]');
+  let match = null;
   for (let i = 0, count = await controls.count(); i < count; i += 1) {
     const control = controls.nth(i);
-    if (!await control.isVisible()) continue;
-    const labels = await control.evaluate(element => [
-      element.getAttribute("aria-label"), element.getAttribute("data-tooltip"),
-      element.getAttribute("title"), element.getAttribute("placeholder"), element.textContent,
-    ]);
-    if (labels.some(label => chatControlKindFromLabel(label) === kind)) return control;
+    if (!await control.isVisible().catch(() => false)) continue;
+    const snapshot = await chatControlSnapshot(control).catch(() => null);
+    if (!snapshot || chatControlKindFromSnapshot(snapshot) !== kind) continue;
+    if (kind === "open" && (snapshot.jsname || snapshot.pressed !== null && snapshot.pressed !== undefined)) return control;
+    match ??= control;
   }
-  if (kind !== "input") return null;
-  // Only fall back within an identified chat panel, never another Meet editor.
-  const fallback = page.locator('[role="complementary"], [role="dialog"], [role="region"]')
-    .filter({ hasText: /Chat(?: with everyone)?|Чат(?: з усіма| со всеми)?/iu })
-    .locator('textarea, [contenteditable="true"]');
-  for (let i = 0, count = await fallback.count(); i < count; i += 1) {
-    if (await fallback.nth(i).isVisible()) return fallback.nth(i);
+  return match;
+}
+
+async function pollChatInput(page, cancelled) {
+  for (let attempt = 0; attempt < 6 && !cancelled(); attempt += 1) {
+    const input = await findChatControl(page, "input");
+    if (input) return input;
+    await page.waitForTimeout(200);
+  }
+  return null;
+}
+
+async function openMeetChat(page, cancelled) {
+  const opener = await findChatControl(page, "open");
+  const alreadyOpen = opener && (await opener.getAttribute("aria-expanded") === "true" || await opener.getAttribute("aria-pressed") === "true") || await findChatControl(page, "close") || await hasOpenChatPanel(page);
+  if (cancelled()) return {};
+  if (opener && !await opener.isEnabled()) return { disabled: true };
+  if (cancelled()) return {};
+  if (opener || alreadyOpen) {
+    if (!alreadyOpen) await opener.click({ timeout: 1500 }).catch(() => {});
+    const input = await pollChatInput(page, cancelled);
+    // An expanded control must never be toggled closed by a fallback shortcut.
+    if (input || cancelled()) return { input };
+    if (alreadyOpen || await hasOpenChatPanel(page) ||
+      opener && (await opener.getAttribute("aria-expanded") === "true" || await opener.getAttribute("aria-pressed") === "true")) return { disabled: true };
+  }
+  await page.keyboard.press(meetChatShortcut()).catch(() => {});
+  let input = await pollChatInput(page, cancelled);
+  if (input || cancelled()) return { input };
+  if (await hasOpenChatPanel(page)) return { disabled: true };
+  const more = await findChatOverflowControl(page);
+  if (!more || cancelled()) return {};
+  let selectedChat = false;
+  try {
+    await more.click({ timeout: 1500 });
+    for (let attempt = 0; attempt < 6 && !cancelled(); attempt += 1) {
+      const item = await findChatControl(page, "open", { menu: true });
+      if (cancelled()) return {};
+      if (item) {
+        await item.click({ timeout: 1500 });
+        selectedChat = true;
+        input = await pollChatInput(page, cancelled);
+        return input || cancelled() ? { input } : { disabled: true };
+      }
+      await page.waitForTimeout(200);
+    }
+    return {};
+  } finally {
+    if (!input && !selectedChat) await page.keyboard.press("Escape").catch(() => {});
+  }
+}
+
+async function findChatOverflowControl(page) {
+  const controls = page.locator('button, [role="button"]');
+  for (let i = 0, count = await controls.count(); i < count; i += 1) {
+    const control = controls.nth(i);
+    if (!await control.isVisible().catch(() => false)) continue;
+    const snapshot = await chatControlSnapshot(control).catch(() => null);
+    if (snapshot?.labels.some(label => /^(?:more options|meeting tools|більше варіантів|інші опції|інструменти для проведення зустрічей|другие параметры|ещё|еще|ще)$/iu.test(normalizeChatControlLabel(label)))) return control;
   }
   return null;
 }
@@ -623,19 +1147,124 @@ async function findHandControl(page) {
   return null;
 }
 
-async function ensureMeetCaptions(page, logger) {
-  if (await findCaptionControl(page, "on")) return "on";
+async function anyVisible(locator) {
+  for (let i = 0, count = await locator.count(); i < count; i += 1) {
+    if (await locator.nth(i).isVisible().catch(() => false)) return true;
+  }
+  return false;
+}
 
-  const offControl = await findCaptionControl(page, "off");
-  if (offControl) {
-    await offControl.click({ force: true }).catch(() => {});
-    await page.waitForTimeout(750);
-    if (await findCaptionControl(page, "on")) return "on";
+async function hasCallToolbar(page) {
+  return anyVisible(page.getByRole("button", {
+    name: /^(?:Leave call|Hang up|End call|Завершити дзвінок|Завершити виклик|Покинути дзвінок|Вийти з дзвінка|Завершить звонок|Покинуть звонок)(?:\s*\([^)]*\))?$/iu,
+  }));
+}
+
+async function captionsAreEnabled(page) {
+  return Boolean(await findCaptionControl(page, "on")) || anyVisible(page.getByRole("region", {
+    name: /^(?:Субтитри|Captions|Субтитры)$/iu,
+  }));
+}
+
+export function createCaptionWatchdog(page, logger = {}, { now = Date.now, onState = () => {} } = {}) {
+  let busy = false, stopped = false, successLogged = false;
+  let nextAttempt = 0, failures = 0, lastWarning = -Infinity;
+  const report = (state) => {
+    if (stopped) return;
+    onState(state);
+    if (state === "on") {
+      failures = 0;
+      nextAttempt = 0;
+      if (!successLogged) logger.info?.("[meet][captions] enabled");
+      successLogged = true;
+    }
+  };
+  const warn = () => {
+    if (stopped || now() - lastWarning < 60_000) return;
+    lastWarning = now();
+    logger.warn?.("[meet][captions] enablement failed: captions not confirmed; watchdog will retry");
+  };
+  return {
+    stop() { stopped = true; },
+    async check() {
+      if (busy || stopped) return;
+      busy = true;
+      try {
+        if (!await hasCallToolbar(page)) { report("unknown"); return; }
+        if (await captionsAreEnabled(page)) { report("on"); return; }
+        report("unknown");
+        if (now() < nextAttempt || stopped) return;
+        // Reserve the next retry even if the page disappears during enablement.
+        nextAttempt = now() + Math.min(30_000, 5000 * 2 ** Math.min(failures++, 3));
+        const state = await ensureMeetCaptions(page, {});
+        report(state);
+        if (state !== "on") warn();
+      } catch {
+        report("unknown");
+        warn();
+      } finally {
+        busy = false;
+      }
+    },
+  };
+}
+
+async function ensureMeetCaptions(page, logger = {}) {
+  if (!await hasCallToolbar(page)) return "unknown";
+  const enabled = async (closePopup = false) => {
+    if (closePopup) await page.keyboard.press("Escape").catch(() => {});
+    logger.info?.("[meet][captions] enabled");
+    return "on";
+  };
+  const waitUntilEnabled = async () => {
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      if (await captionsAreEnabled(page)) return true;
+      await page.waitForTimeout(150);
+    }
+    return false;
+  };
+  if (await captionsAreEnabled(page)) return enabled();
+
+  const popup = await findCaptionControl(page, "popup-opener");
+  if (popup) {
+    if (await popup.getAttribute("aria-expanded") !== "true") await popup.click({ timeout: 1500 }).catch(() => {});
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const turnOn = await findCaptionControl(page, "off", { dialog: true });
+      if (turnOn) {
+        await turnOn.click({ timeout: 1500 }).catch(() => {});
+        break;
+      }
+      await page.waitForTimeout(150);
+    }
+    if (await waitUntilEnabled()) return enabled(true);
+    await page.keyboard.press("Escape").catch(() => {});
+  } else {
+    const offControl = await findCaptionControl(page, "off");
+    if (offControl) {
+      await offControl.click({ timeout: 1500 }).catch(() => {});
+      if (await waitUntilEnabled()) return enabled();
+    }
   }
 
-  await page.keyboard.press("c").catch(() => {});
-  await page.waitForTimeout(750);
-  if (await findCaptionControl(page, "on")) return "on";
+  // Keyboard shortcuts must not insert text into an open chat composer.
+  const focused = await page.evaluate(() => {
+    document.activeElement?.blur();
+    const body = document.body;
+    const tabIndex = body.getAttribute("tabindex");
+    body.setAttribute("tabindex", "-1");
+    body.focus();
+    const focused = document.activeElement === body;
+    if (tabIndex === null) body.removeAttribute("tabindex");
+    else body.setAttribute("tabindex", tabIndex);
+    return focused;
+  }).catch(() => false);
+  if (focused) {
+    // Recheck after focusing, in case the earlier click took effect late.
+    if (!await hasCallToolbar(page)) return "unknown";
+    if (await captionsAreEnabled(page)) return enabled();
+    await page.keyboard.press("c").catch(() => {});
+    if (await waitUntilEnabled()) return enabled(true);
+  }
 
   logger.warn?.("[meet][captions] enablement failed: no enabled caption control was detected after click and keyboard fallback");
   return "unknown";
@@ -881,6 +1510,7 @@ export class BrowserMeetTransport {
     this.chatQueue = Promise.resolve();
     this.chatGeneration = 0;
     this.chatDisabled = false;
+    this.chatDiagnosticsLogged = false;
     this.presenceTimer = null;
     this.seenOthers = false;
     this.aloneSince = null;
@@ -892,6 +1522,8 @@ export class BrowserMeetTransport {
     this.reconnecting = false;
     this.presenceCheckPending = false;
     this.captionState = "unknown";
+    this.captionWatchdog = null;
+    this.captionWatchdogTimer = null;
     this.audioFrames = 0;
     this.audibleFrames = 0;
     this.receivedCaptions = 0;
@@ -960,10 +1592,19 @@ export class BrowserMeetTransport {
   #startMediaDiagnostics() {
     clearInterval(this.mediaDiagnosticTimer);
     this.lastMediaDiagnosticCode = null;
+    let lastAudioCode = null;
     this.mediaDiagnosticTimer = setInterval(async () => {
       if (!this.page || this.page.isClosed()) return;
-      const extraction = await this.page.evaluate(() => window.__meetingAgentCaptionStats ?? {})
+      const extraction = await this.page.evaluate(() => ({
+        ...window.__meetingAgentCaptionStats,
+        audio: window.__meetingAgentAudioDiagnostics?.(true),
+      }))
         .catch(() => ({}));
+      const audioHealth = audioHealthFromSnapshot(extraction.audio);
+      if (lastAudioCode !== audioHealth.code || audioHealth.code !== "healthy-audio") {
+        this.logger.info?.(`[meet][audio:${audioHealth.code}] ${audioHealth.message}; ${JSON.stringify(extraction.audio ?? {})}`);
+      }
+      lastAudioCode = audioHealth.code;
       const health = captionHealthFromSnapshot({
         captionState: this.captionState,
         audioFrames: this.audioFrames,
@@ -979,7 +1620,7 @@ export class BrowserMeetTransport {
         return;
       }
       this.logger.warn?.(`[meet][diagnostic:${health.code}] ${health.message}; ${details}`);
-    }, 15_000);
+    }, 10_000);
     this.mediaDiagnosticTimer.unref?.();
   }
 
@@ -1028,6 +1669,8 @@ export class BrowserMeetTransport {
   }
 
   async #joinOnce() {
+    clearInterval(this.captionWatchdogTimer);
+    this.captionWatchdog?.stop();
     this.handRaised = false;
     this.captionState = "unknown";
     this.audioFrames = 0;
@@ -1052,6 +1695,8 @@ export class BrowserMeetTransport {
       this.presenceTimer = null;
       clearInterval(this.mediaDiagnosticTimer);
       this.mediaDiagnosticTimer = null;
+      clearInterval(this.captionWatchdogTimer);
+      this.captionWatchdog?.stop();
       this.#scheduleReconnect("browser-closed");
     });
     await this.context.addInitScript({ content: AUDIO_BRIDGE_SCRIPT });
@@ -1165,10 +1810,12 @@ export class BrowserMeetTransport {
     if (cameraStillOn) throw new Error("Google Meet camera could not be turned off");
     await this.page.evaluate(() => window.__meetingAgentStartCapture());
     await this.page.evaluate(() => window.__meetingAgentStartCaptions());
-    this.captionState = await ensureMeetCaptions(this.page, this.logger);
-    if (this.captionState === "on") {
-      this.logger.info?.("[meet][captions] enabled and extraction observer is active");
-    }
+    this.captionWatchdog = createCaptionWatchdog(this.page, this.logger, {
+      onState: state => { this.captionState = state; },
+    });
+    await this.captionWatchdog.check();
+    this.captionWatchdogTimer = setInterval(() => void this.captionWatchdog.check(), 5000);
+    this.captionWatchdogTimer.unref?.();
     const sampleRate = await this.page.evaluate(() => window.__meetingAgentSampleRate);
     if (sampleRate !== AUDIO_SAMPLE_RATE) {
       throw new Error(`Chromium opened audio at ${sampleRate} Hz; ${AUDIO_SAMPLE_RATE} Hz is required`);
@@ -1211,8 +1858,33 @@ export class BrowserMeetTransport {
   #setChatDisabled(disabled) {
     if (this.chatDisabled === disabled) return;
     this.chatDisabled = disabled;
-    if (disabled) this.logger.warn?.("[meet] chat send failed: chat disabled by host");
+    if (disabled) this.logger.warn?.('[meet] chat disabled by host: ask the host to turn on "Дозволити учасникам надсилати повідомлення" (Allow participants to send messages)');
     else this.logger.info?.("[meet] chat available again");
+  }
+
+  async #logChatDiagnostics() {
+    if (this.chatDiagnosticsLogged) return;
+    this.chatDiagnosticsLogged = true;
+    const snapshots = [];
+    try {
+      const controls = this.page?.locator('button, [role="button"]');
+      for (let i = 0, count = controls ? await controls.count() : 0; i < count; i += 1) {
+        const control = controls.nth(i);
+        if (!await control.isVisible().catch(() => false)) continue;
+        const snapshot = await control.evaluate(element => ({
+          ariaLabel: element.getAttribute("aria-label"),
+          tooltip: element.getAttribute("data-tooltip"),
+          title: element.getAttribute("title"),
+        })).catch(() => null);
+        if (snapshot) snapshots.push(snapshot);
+        if (sanitizeChatDiagnosticLabels(snapshots).length === 40) break;
+      }
+    } catch {
+      // The page may already be closed; still emit one bounded diagnostic line.
+    }
+    try {
+      this.logger.warn?.(`[meet] chat diagnostics: buttons=${JSON.stringify(sanitizeChatDiagnosticLabels(snapshots))}`);
+    } catch { /* Diagnostics must never escape into the runtime. */ }
   }
 
   async sendChatMessage(text, { signal } = {}) {
@@ -1225,22 +1897,14 @@ export class BrowserMeetTransport {
       if (!this.page || this.page.isClosed()) throw new Error("meeting page unavailable");
       let input = await findChatControl(this.page, "input");
       if (!input) {
-        const opener = await findChatControl(this.page, "open");
-        if (!opener) throw new Error("chat control unavailable");
-        if (!await opener.isEnabled()) {
+        const opened = await openMeetChat(this.page, cancelled);
+        if (cancelled()) return false;
+        if (opened.disabled) {
           this.#setChatDisabled(true);
           return false;
         }
-        const alreadyOpen = await opener.getAttribute("aria-expanded") === "true" ||
-          await opener.getAttribute("aria-pressed") === "true";
-        if (cancelled()) return false;
-        if (!alreadyOpen) await opener.click({ timeout: 1500 });
-        // Meet renders the panel asynchronously after the control is clicked.
-        for (let attempt = 0; attempt < 6 && !input; attempt += 1) {
-          if (cancelled()) return false;
-          input = await findChatControl(this.page, "input");
-          if (!input) await this.page.waitForTimeout(200);
-        }
+        input = opened.input;
+        if (!input) throw new Error("chat control unavailable");
       }
       if (cancelled()) return false;
       // Playwright's isEnabled includes native disabled and aria-disabled.
@@ -1255,13 +1919,25 @@ export class BrowserMeetTransport {
         await input.fill(message, { timeout: 1500 });
         const send = await findChatControl(this.page, "send");
         if (cancelled()) return false;
-        if (send) await send.click({ timeout: 1500 });
-        else await input.press("Enter", { timeout: 1500 });
+        let sent = false;
+        if (send) {
+          for (let attempt = 0; attempt < 15 && !cancelled(); attempt += 1) {
+            if (await send.isEnabled().catch(() => false)) {
+              if (cancelled()) return false;
+              sent = await send.click({ timeout: 1500 }).then(() => true, () => false);
+              break;
+            }
+            await this.page.waitForTimeout(100);
+          }
+        }
+        if (cancelled()) return false;
+        if (!sent) await input.press("Enter", { timeout: 1500 });
       }
       return !cancelled();
-    }).catch(error => {
+    }).catch(async error => {
       if (cancelled()) return false;
       this.logger.warn?.(`[meet] chat send failed: ${error.message}`);
+      await this.#logChatDiagnostics();
       return false;
     });
     return this.chatQueue;
@@ -1298,6 +1974,8 @@ export class BrowserMeetTransport {
     this.presenceTimer = null;
     clearInterval(this.mediaDiagnosticTimer);
     this.mediaDiagnosticTimer = null;
+    clearInterval(this.captionWatchdogTimer);
+    this.captionWatchdog?.stop();
     try {
       await clickButton(this.page, ["Leave call", "Hang up", "End call"]);
     } finally {
@@ -1359,6 +2037,8 @@ export {
   MEET_BROWSER_ARGS,
   captionCandidateOnSpeakerChange,
   captionControlStateFromSnapshot,
+  captionRegionForNode,
+  ensureMeetCaptions,
   captionHealthFromSnapshot,
   captionKeyWasRecentlySent,
   captionMatchesExpectedSpeech,

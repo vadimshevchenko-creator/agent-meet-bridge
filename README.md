@@ -19,7 +19,7 @@ Agent Meet Bridge started with the Codex stack. Its meeting, transcript, harness
 | --- | --- |
 | Meeting presence | Dedicated Playwright-controlled Chrome profile; headed or headless |
 | Addressability | Passive wake-name policy with a short follow-up window |
-| Input transcript | Meet live captions or realtime-provider transcription, mirrored into the sidecar and Markdown/JSONL |
+| Input transcript | Meet captions or realtime transcription, mirrored into the sidecar and Markdown/JSONL; after 5 seconds without audible input, finalized captions can trigger replies under the same wake-name policy |
 | Agent harness | Durable Codex, Claude Code, Cursor, Hermes, or Pi sessions |
 | Spoken replies | Local macOS speech, OpenAI Realtime, Grok Voice, or experimental Codex Realtime |
 | Private backchannel | Token-authenticated `127.0.0.1` sidebar; private by default |
@@ -214,8 +214,9 @@ The default local runtime treats Google Meet captions as the authoritative trans
 - Meet controls recognition quality and caption availability.
 - Caption DOM and accessible labels are private implementation details and may change.
 - Captions must remain enabled in the participant session.
+- Set the caption language in the bot's Meet caption settings to match the meeting language (for example, Ukrainian or Russian).
 
-OpenAI Realtime and Grok Voice do not depend on captions for hearing. The bridge intercepts remote WebRTC audio tracks before Meet application code, mixes them in an `AudioWorklet`, emits exact 100 ms 48 kHz PCM frames, and downsamples when a provider requires 24 kHz. Provider transcription is stored in the same timeline. This removes caption latency and DOM dependence, but mixed audio is currently labeled `Meeting`; speaker diarization remains the next transcript milestone.
+OpenAI Realtime and Grok Voice receive exact 100 ms 48 kHz PCM frames (downsampled when needed) from the strongest WebRTC, page AudioContext, or media-element capture path, with per-kind peak diagnostics and silent host playback; a post-admission caption watchdog retries with backoff so addressed captions can still trigger replies when PCM is silent. Provider transcription shares the timeline, but mixed audio is labeled `Meeting`; speaker diarization remains the next transcript milestone.
 
 The return path is always real audio: the selected voice provider emits PCM and the bridge injects it into a synthetic Meet microphone.
 

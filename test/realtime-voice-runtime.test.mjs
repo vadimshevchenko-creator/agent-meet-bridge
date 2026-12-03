@@ -108,7 +108,7 @@ async function turnFixture(t, options = {}) {
   const emit = async (event) => { socket.event(event); await runtime.eventQueue; };
   return { runtime, socket, clock, audio, hands, barges: () => barges, emit,
     transcript: (text) => emit({ type: "conversation.item.input_audio_transcription.completed", transcript: text }),
-    created: (id) => emit({ type: "response.created", response: { id } }),
+    created: (id) => emit({ type: "response.created", response: { id, metadata: runtime.responseRequest?.event.response.metadata } }),
     // Turn-taking tests use a transcribing provider. Pass null (or use
     // smallAudio) to exercise raw audio arriving before transcript evidence.
     delta: async (id, value, text = "Here is the answer") => {
@@ -128,6 +128,486 @@ const outputText = (f, id, text, legacy = false) => f.emit({
   type: legacy ? "response.audio_transcript.delta" : "response.output_audio_transcript.delta", response_id: id, delta: text,
 });
 
+async function slowLookup(t, options = {}) {
+  let resolve;
+  const logs = [];
+  const f = await turnFixture(t, { harnessEnabled: true,
+    logger: { debug: line => logs.push(line) },
+    onHarnessRequest: () => new Promise(done => { resolve = done; }), ...options });
+  await f.transcript("Атлас, найди информацию про enterprise модуль");
+  await f.created("lookup");
+  await f.emit({ type: "response.function_call_arguments.done", response_id: "lookup",
+    name: "ask_agent", call_id: "lookup-call", arguments: '{}' });
+  await f.done("lookup");
+  return { ...f, logs, finish: async () => {
+    resolve({ answer: "Enterprise is on dev" });
+    await new Promise(done => setImmediate(done));
+    await f.runtime.eventQueue;
+  } };
+}
+
+test("long silent lookup explicitly requests and plays its result without another utterance", async t => {
+  const f = await slowLookup(t);
+  await f.clock.advance(180_000, f.runtime);
+  await f.finish();
+  const request = f.socket.sent.find(e => e.type === "response.create");
+  assert.ok(request);
+  assert.match(request.response.instructions, /tool result/i);
+  await f.created("answer");
+  await f.delta("answer", 7);
+  assert.deepEqual(f.audio, [7]);
+  assert.ok(f.logs.some(line => /tool-result.*arrived/.test(line)));
+  assert.ok(f.logs.some(line => /tool-result.*speak-now/.test(line)));
+});
+
+for (const release of ["quiet", "invite"]) test(`late tool result holds for another speaker and releases on ${release}`, async t => {
+  const f = await slowLookup(t, { roomQuietGraceMs: 1800 });
+  await f.clock.advance(60_000, f.runtime);
+  await f.emit({ type: "input_audio_buffer.speech_started", item_id: "other" });
+  await f.finish();
+  assert.deepEqual(f.hands, ["up"], "raise the hand as soon as the completed result is ready");
+  await f.created("answer");
+  await f.delta("answer", 8);
+  await f.done("answer");
+  assert.deepEqual(f.audio, []);
+  assert.deepEqual(f.hands, ["up"]);
+  if (release === "quiet") {
+    await f.emit({ type: "input_audio_buffer.speech_stopped", item_id: "other" });
+    await f.transcript("We are discussing the roadmap");
+    await f.clock.advance(1799, f.runtime);
+    assert.deepEqual(f.audio, []);
+    await f.clock.advance(1, f.runtime);
+  } else await f.transcript("Атлас, продолжай");
+  assert.deepEqual(f.audio, [8]);
+  assert.deepEqual(f.hands, ["up", "down"]);
+});
+
+for (const addressed of [false, true]) test(`pending lookup survives only unaddressed speech: addressed=${addressed}`, async t => {
+  const f = await slowLookup(t);
+  await f.transcript(addressed ? "Атлас, проверь billing вместо enterprise" : "Let's discuss tomorrow's roadmap");
+  await f.clock.advance(60_000, f.runtime);
+  await f.finish();
+  assert.equal(f.socket.sent.some(e => e.item?.type === "function_call_output"), !addressed);
+  assert.equal(f.socket.sent.some(e => e.type === "response.create"), !addressed);
+  if (addressed) assert.ok(f.logs.some(line => /invalidated.*new-addressed-request/.test(line)));
+});
+
+for (const speaker of ["Ви", "Вы", "You"]) test(`self caption echo is ignored during and after playback: ${speaker}`, async t => {
+  const turns = [];
+  const f = await turnFixture(t, { onTranscript: turn => turns.push(turn) });
+  await f.transcript("Atlas, explain enterprise");
+  await f.created("answer");
+  await f.delta("answer", 9, "Enterprise functionality is available on the development branch today");
+  assert.equal(f.runtime.appendCaption({ speaker, text: "Was? Enterprise analyst yes, at a plan." }), false);
+  await f.done("answer");
+  await f.clock.advance(1500, f.runtime);
+  assert.equal(f.runtime.appendCaption({ speaker, text: "Atlas enterprise development" }), false);
+  await f.clock.advance(3000, f.runtime);
+  assert.equal(f.runtime.appendCaption({ speaker, text: "Enterprise functionality is available on the dev branch today" }), false);
+  await f.transcript("Enterprise functionality is available on the dev branch today");
+  assert.equal(turns.filter(turn => turn.kind === "speech").length, 1);
+  assert.equal(f.runtime.pendingCaptions.size, 0);
+  assert.equal(f.runtime.roomBusyUntil, 0);
+});
+
+test("terminal response event never sends response.cancel without an active response", async t => {
+  const f = await turnFixture(t);
+  await f.transcript("Atlas, answer");
+  await f.created("answer");
+  await f.emit({ type: "response.done", response: { id: "answer", status: "cancelled" } });
+  assert.equal(f.socket.sent.some(e => e.type === "response.cancel"), false);
+  await f.transcript("Atlas, stop");
+  assert.equal(f.socket.sent.some(e => e.type === "response.cancel"), false);
+});
+
+test("a finished tool answer survives a long busy room and then speaks", async t => {
+  const f = await slowLookup(t, { holdTimeoutMs: 2000 });
+  await f.emit({ type: "input_audio_buffer.speech_started" });
+  await f.finish();
+  await f.created("answer"); await f.delta("answer", 1); await f.done("answer");
+  await f.clock.advance(180_000, f.runtime);
+  assert.equal(f.runtime.heldResponse?.id, "answer");
+  assert.deepEqual(f.hands, ["up"]);
+  await f.emit({ type: "input_audio_buffer.speech_stopped" });
+  await f.clock.advance(1800, f.runtime);
+  assert.deepEqual(f.audio, [1]);
+  assert.deepEqual(f.hands, ["up", "down"]);
+});
+
+test("new addressed request invalidates a completed continuation awaiting response.created", async t => {
+  const f = await slowLookup(t);
+  await f.finish();
+  await f.transcript("Atlas, check billing instead");
+  await f.created("old-answer"); await f.delta("old-answer", 1);
+  assert.deepEqual(f.audio, []);
+  await f.done("old-answer");
+  await f.created("new-answer"); await f.delta("new-answer", 2);
+  assert.deepEqual(f.audio, [2]);
+});
+
+test("an echo transcript before VAD stop cannot leave the room busy", async t => {
+  const f = await turnFixture(t);
+  await f.transcript("Atlas, explain enterprise");
+  await f.created("answer"); await f.delta("answer", 1, "Enterprise functionality is on the development branch");
+  await f.done("answer");
+  await f.emit({ type: "input_audio_buffer.speech_started", item_id: "echo" });
+  await f.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "echo",
+    transcript: "Enterprise functionality is on the development branch" });
+  await f.emit({ type: "input_audio_buffer.speech_stopped", item_id: "echo" });
+  assert.equal(f.runtime.roomSpeaking, false);
+  assert.equal(f.runtime.roomBusyUntil, 0);
+  await f.emit({ type: "input_audio_buffer.speech_started", item_id: "participant" });
+  await f.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "echo",
+    transcript: "Enterprise functionality is on the development branch" });
+  assert.equal(f.runtime.roomSpeaking, true);
+});
+
+test("caption-only background speech holds a lookup without invalidating it", async t => {
+  const f = await slowLookup(t, { roomQuietGraceMs: 1800 });
+  f.runtime.appendCaption({ speaker: "Alex", text: "We should review tomorrow's roadmap" });
+  await f.finish();
+  await f.created("answer"); await f.delta("answer", 1); await f.done("answer");
+  assert.deepEqual(f.hands, ["up"]);
+  await f.clock.advance(1200, f.runtime);
+  await f.clock.advance(1800, f.runtime);
+  assert.deepEqual(f.audio, [1]);
+  assert.deepEqual(f.hands, ["up", "down"]);
+});
+
+test("invite while the tool continuation awaits response.created yields the floor", async t => {
+  const f = await slowLookup(t);
+  await f.emit({ type: "input_audio_buffer.speech_started" });
+  await f.finish();
+  assert.deepEqual(f.hands, ["up"]);
+  await f.transcript("Атлас, продолжай");
+  await f.created("answer"); await f.delta("answer", 1);
+  assert.deepEqual(f.audio, [1]);
+  assert.deepEqual(f.hands, ["up", "down"]);
+});
+
+for (const output of ["audio", "tool"]) test(`unsolicited active-mode ${output} cannot replace a held tool result`, async t => {
+  const f = await slowLookup(t, { mode: "active", onCodeSearch: async () => "Unsolicited result" });
+  await f.emit({ type: "input_audio_buffer.speech_started" });
+  await f.finish();
+  await f.created("answer"); await f.delta("answer", 1); await f.done("answer");
+  await f.transcript("We are still reviewing the roadmap");
+  await f.created("ambient");
+  if (output === "tool") {
+    await f.emit({ type: "response.function_call_arguments.done", response_id: "ambient",
+      name: "search_code", call_id: "ambient-search", arguments: '{"query":"roadmap"}' });
+    await f.done("ambient"); await settle(f);
+    await f.created("ambient-result"); await f.delta("ambient-result", 2); await f.done("ambient-result");
+  } else { await f.delta("ambient", 2); await f.done("ambient"); }
+  assert.equal(f.runtime.heldResponse?.id, "answer");
+  await f.emit({ type: "input_audio_buffer.speech_stopped" });
+  await f.clock.advance(1800, f.runtime);
+  assert.deepEqual(f.audio, [1]);
+});
+
+// Hold tests exercise unsolicited active-mode answers. Directly addressed
+// questions now yield the floor even if VAD still reports room speech.
+async function proactive(f, text = "Explain the project") {
+  const mode = f.runtime.mode;
+  f.runtime.mode = "active";
+  try { await f.transcript(text); } finally { f.runtime.mode = mode; }
+}
+
+test("caption fallback debounces updates, records one turn and deduplicates revisions", async (t) => {
+  const transcripts = [];
+  const f = await turnFixture(t, { onTranscript: e => transcripts.push(e) });
+  f.runtime.appendCaption({ speaker: "Olena", text: "Atlas, can" });
+  await f.clock.advance(1000, f.runtime);
+  f.runtime.appendCaption({ speaker: "Olena", text: "Atlas, can you hear me?" });
+  await f.clock.advance(1199, f.runtime);
+  assert.equal(transcripts.length, 0);
+  await f.clock.advance(1, f.runtime);
+  assert.deepEqual(transcripts, [{ speaker: "Olena", text: "Atlas, can you hear me?", kind: "speech" }]);
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 1);
+  assert.equal(f.socket.sent.find(e => e.type === "conversation.item.create").item.content[0].text, "Olena: Atlas, can you hear me?");
+  f.runtime.appendCaption({ speaker: "Olena", text: "Atlas, can you hear me?" });
+  await f.clock.advance(1500, f.runtime);
+  assert.equal(transcripts.length, 1);
+});
+
+for (const name of ["Atlas", "Атлас", "Atlass", "Atlus", "Отлас"]) {
+  test(`caption fallback uses wake gating: ${name}`, async (t) => {
+    const f = await turnFixture(t);
+    f.runtime.appendCaption({ speaker: "Olena", text: "The build is ready." });
+    await f.clock.advance(1200, f.runtime);
+    assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 0);
+    f.runtime.appendCaption({ speaker: "Olena", text: `${name}, explain the build?` });
+    await f.clock.advance(1200, f.runtime);
+    assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 1);
+  });
+}
+
+test("silent Meet PCM plus the addressed Russian caption requests a realtime answer", async (t) => {
+  const f = await turnFixture(t);
+  for (let i = 0; i < 10; i += 1) f.runtime.appendAudio(Buffer.alloc(9600));
+  f.runtime.appendCaption({ speaker: "Vadym", text: "Атлас, ты меня слышишь?" });
+  await f.clock.advance(1200, f.runtime);
+  const request = f.socket.sent.find(e => e.type === "response.create");
+  assert.ok(request?.response.metadata.caption_turn);
+  assert.equal(f.socket.sent.find(e => e.type === "conversation.item.create").item.content[0].text,
+    "Vadym: Атлас, ты меня слышишь?");
+  await f.emit({ type: "response.created", response: { id: "russian-caption", metadata: request.response.metadata } });
+  await f.delta("russian-caption", 1);
+  await f.done("russian-caption");
+  await f.clock.advance(1500, f.runtime);
+  assert.deepEqual(f.audio, [1]);
+});
+
+test("audible input switches captions back to hints, including pending captions", async (t) => {
+  const transcripts = [];
+  const f = await turnFixture(t, { onTranscript: e => transcripts.push(e) });
+  f.runtime.appendCaption({ speaker: "Olena", text: "Atlas, explain the API?" });
+  f.runtime.appendAudio(Buffer.from([0, 4, 0, 4]));
+  await f.clock.advance(1200, f.runtime);
+  assert.equal(transcripts.length, 0);
+  f.runtime.appendCaption({ speaker: "Olena", text: "Atlas, explain the schema?" });
+  await f.clock.advance(1200, f.runtime);
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 0);
+  await f.clock.advance(5000, f.runtime);
+  f.runtime.appendCaption({ speaker: "Olena", text: "Atlas, explain the deployment?" });
+  await f.clock.advance(1200, f.runtime);
+  assert.equal(transcripts.length, 1);
+});
+
+for (const audioFirst of [true, false]) {
+  test(`caption/audio dedupe in both arrival orders: audioFirst=${audioFirst}`, async (t) => {
+    const transcripts = [];
+    const f = await turnFixture(t, { onTranscript: e => transcripts.push(e) });
+    const text = "Atlas, can you explain the API?";
+    f.runtime.appendCaption({ speaker: "Olena", text });
+    if (audioFirst) await f.transcript(text);
+    await f.clock.advance(1200, f.runtime);
+    if (!audioFirst) {
+      const request = f.socket.sent.find(e => e.type === "response.create");
+      await f.emit({ type: "response.created", response: { id: "caption-answer", metadata: request?.response?.metadata } });
+      await f.transcript(text);
+      await f.created("duplicate-audio-answer");
+      assert.ok(f.socket.sent.some(e => e.type === "response.cancel" && e.response_id === "duplicate-audio-answer"));
+      assert.equal(f.runtime.responses.get("caption-answer").cancelled, undefined);
+    }
+    assert.equal(transcripts.length, 1);
+    assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, audioFirst ? 0 : 1);
+  });
+}
+
+test("self captions and captions after close never create turns", async (t) => {
+  const transcripts = [];
+  const f = await turnFixture(t, { agentDisplayName: "Engineering Helper", onTranscript: e => transcripts.push(e) });
+  for (const speaker of ["Atlas", "atlas bot", "Engineering Helper"]) {
+    assert.equal(f.runtime.appendCaption({ speaker, text: "Atlas, explain this?" }), false);
+  }
+  f.runtime.appendCaption({ speaker: "Olena", text: "Atlas, explain this?" });
+  await f.runtime.close();
+  await f.clock.advance(2000, f.runtime);
+  assert.equal(transcripts.length, 0);
+});
+
+test("addressed chat continuation and three later questions always deliver audio", async (t) => {
+  const posted = [];
+  const f = await turnFixture(t, { onSendChat: async ({ text }) => { posted.push(text); return true; } });
+  await f.emit({ type: "input_audio_buffer.speech_started" });
+  await f.transcript("Атлас, коротко напиши про проект в чат"); await f.created("chat");
+  await f.delta("chat", 1);
+  await f.emit({ type: "response.function_call_arguments.done", response_id: "chat", name: "send_chat_message", call_id: "post", arguments: '{"text":"Project summary"}' });
+  await f.done("chat"); await settle(f);
+  await f.emit({ type: "input_audio_buffer.speech_stopped" });
+  await f.clock.advance(1800, f.runtime);
+  assert.deepEqual(posted, ["Project summary"]);
+  assert.ok(f.socket.sent.some(e => e.item?.type === "function_call_output"));
+  await f.created("followup"); await f.delta("followup", 2, "Скинул в чат."); await f.done("followup");
+  for (const [i, question] of ["Атлас, ты поднял руку, что ты хотел сказать?", "Атлас, почему ты молчишь?", "Атлас, ты тут?"].entries()) {
+    await f.transcript(question); await f.created(`q${i}`); await f.delta(`q${i}`, i + 3); await f.done(`q${i}`);
+  }
+  assert.deepEqual(f.audio, [1, 2, 3, 4, 5]);
+  assert.equal(f.runtime.heldResponse, null);
+  assert.equal(f.runtime.handRaised, false);
+});
+
+test("an addressed question supersedes a proactive held response and lowers the hand", async (t) => {
+  const f = await turnFixture(t, { mode: "active" });
+  await f.emit({ type: "input_audio_buffer.speech_started" });
+  await f.transcript("The project has a problem"); await f.created("held"); await f.delta("held", 1); await f.done("held");
+  assert.deepEqual(f.hands, ["up"]);
+  await f.transcript("Атлас, что ты хотел сказать?"); await f.created("answer"); await f.delta("answer", 2);
+  assert.deepEqual(f.audio, [2]);
+  assert.deepEqual(f.hands, ["up", "down"]);
+  assert.equal(f.runtime.heldResponse, null);
+});
+
+test("tool and operator response requests wait for active generation and response.created", async (t) => {
+  let resolve;
+  const f = await turnFixture(t, { mode: "active", onSendChat: () => new Promise(r => { resolve = r; }) });
+  await f.transcript("Atlas, post in chat"); await f.created("tool");
+  await f.emit({ type: "response.function_call_arguments.done", response_id: "tool", name: "send_chat_message", call_id: "post", arguments: '{"text":"hello"}' });
+  await f.done("tool"); await settle(f);
+  await f.transcript("We are still discussing the project"); await f.created("other");
+  resolve(true); await settle(f);
+  await f.runtime.speak("Operator message");
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 0);
+  await f.done("other");
+  await f.clock.advance(1800, f.runtime);
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 1);
+  await f.created("continuation"); await f.delta("continuation", 1); await f.done("continuation");
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 2);
+  await f.created("operator"); await f.delta("operator", 2); await f.done("operator");
+  assert.deepEqual(f.audio, [1, 2]);
+});
+
+test("active-response collision retries after response.done without losing audio permission", async (t) => {
+  const errors = [];
+  const f = await turnFixture(t, { onError: e => errors.push(e) });
+  await f.runtime.speak("Hello");
+  await f.emit({ type: "error", error: { code: "conversation_already_has_active_response", message: "Conversation already has an active response in progress: resp_busy. Wait until the response is finished before creating a new one." } });
+  await f.created("resp_busy"); await f.done("resp_busy");
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 2);
+  const request = f.socket.sent.filter(e => e.type === "response.create").at(-1);
+  await f.emit({ type: "response.created", response: { id: "retry", metadata: request.response?.metadata } });
+  await f.delta("retry", 7); await f.done("retry");
+  assert.deepEqual(f.audio, [7]);
+  assert.deepEqual(errors, []);
+});
+
+test("queued caption fallback is discarded when audible PCM resumes", async (t) => {
+  const f = await turnFixture(t);
+  await f.transcript("Atlas, explain"); await f.created("busy");
+  f.runtime.appendCaption({ speaker: "Ви", text: "Атлас, ты тут?" });
+  await f.clock.advance(1200, f.runtime);
+  f.runtime.appendAudio(Buffer.from([0, 4, 0, 4]));
+  await f.done("busy");
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 0);
+});
+
+for (const speaker of ["You", "Вы", "Ви"]) test(`local-user caption label is a normal speaker: ${speaker}`, async (t) => {
+  const transcripts = [];
+  const f = await turnFixture(t, { onTranscript: e => transcripts.push(e) });
+  assert.equal(f.runtime.appendCaption({ speaker, text: "Атлас, ты тут?" }), true);
+  await f.clock.advance(1200, f.runtime);
+  assert.equal(transcripts[0]?.speaker, speaker);
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 1);
+});
+
+test("transcript without delivered audio logs hold and playback state", async (t) => {
+  const logs = [];
+  const f = await turnFixture(t, { onAudio: () => false, logger: { debug: text => logs.push(text) } });
+  await f.transcript("Atlas, explain"); await f.created("unheard"); await f.delta("unheard", 1); await f.done("unheard");
+  assert.ok(logs.some(line => line.includes("transcript-without-audio") && line.includes("unheard") && line.includes("heldResponse") && line.includes("playingResponse")));
+});
+
+test("an automatic VAD response cannot steal a pending operator request permission", async (t) => {
+  const f = await turnFixture(t);
+  await f.runtime.speak("Operator message");
+  await f.emit({ type: "response.created", response: { id: "vad" } });
+  await f.transcript("Bob, explain"); await f.delta("vad", 1);
+  await f.emit({ type: "error", error: { code: "conversation_already_has_active_response", event_id: f.runtime.responseRequest.event.event_id } });
+  await f.done("vad");
+  await f.created("operator"); await f.delta("operator", 2); await f.done("operator");
+  assert.deepEqual(f.audio, [2]);
+});
+
+test("response.done without response.created unblocks a rejected response request", async (t) => {
+  const f = await turnFixture(t);
+  await f.runtime.speak("Operator message");
+  await f.emit({ type: "error", error: { code: "conversation_already_has_active_response" } });
+  await f.done("unknown-server-turn");
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 2);
+  await f.created("operator"); await f.delta("operator", 2);
+  assert.deepEqual(f.audio, [2]);
+});
+
+test("cancelling a proactive held response lowers its hand immediately", async (t) => {
+  const f = await turnFixture(t);
+  await f.emit({ type: "input_audio_buffer.speech_started" });
+  await proactive(f); await f.created("held"); await f.delta("held", 1);
+  await f.emit({ type: "response.done", response: { id: "held", status: "cancelled" } });
+  assert.deepEqual(f.hands, ["up", "down"]);
+  assert.equal(f.runtime.heldResponse, null);
+});
+
+test("a queued caption is superseded by its audio transcription without suppressing the answer", async (t) => {
+  const f = await turnFixture(t);
+  await f.transcript("Atlas, explain"); await f.created("busy");
+  f.runtime.appendCaption({ speaker: "Ви", text: "Атлас, ты тут?" });
+  await f.clock.advance(1200, f.runtime);
+  await f.done("busy");
+  await f.emit({ type: "error", error: { code: "conversation_already_has_active_response", message: "Conversation already has an active response in progress: resp_audio." } });
+  await f.emit({ type: "response.created", response: { id: "resp_audio" } });
+  await f.transcript("Атлас, ты тут?"); await f.delta("resp_audio", 3); await f.done("resp_audio");
+  assert.deepEqual(f.audio, [3]);
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 1, "do not retry the caption after audio answered it");
+});
+
+test("caption turns hold for another speaker, release on invite, and stop pending playback", async (t) => {
+  const f = await turnFixture(t, { mode: "active" });
+  f.runtime.appendCaption({ speaker: "Olena", text: "Поясни API?" });
+  await f.clock.advance(1000, f.runtime);
+  f.runtime.appendCaption({ speaker: "Bob", text: "I am still explaining the problem" });
+  await f.clock.advance(200, f.runtime);
+  const request = f.socket.sent.find(e => e.type === "response.create");
+  await f.emit({ type: "response.created", response: { id: "caption-held", metadata: request.response.metadata } });
+  await f.delta("caption-held", 1); await f.done("caption-held");
+  f.runtime.mode = "passive";
+  assert.deepEqual(f.audio, []);
+  assert.deepEqual(f.hands, ["up"]);
+  await f.clock.advance(1200, f.runtime);
+  f.runtime.appendCaption({ speaker: "Olena", text: "Атлас, говори" });
+  await f.clock.advance(1200, f.runtime);
+  assert.deepEqual(f.audio, [1]);
+  assert.deepEqual(f.hands, ["up", "down"]);
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 1);
+  f.runtime.appendCaption({ speaker: "Olena", text: "Атлас, стоп" });
+  await f.clock.advance(1200, f.runtime);
+  assert.equal(f.runtime.playingResponse, null);
+});
+
+test("caption stop invalidates a response request before response.created arrives", async (t) => {
+  const f = await turnFixture(t);
+  f.runtime.appendCaption({ speaker: "Olena", text: "Atlas, explain the API?" });
+  await f.clock.advance(1200, f.runtime);
+  const request = f.socket.sent.find(e => e.type === "response.create");
+  f.runtime.appendCaption({ speaker: "Olena", text: "Atlas, stop" });
+  await f.clock.advance(1200, f.runtime);
+  await f.emit({ type: "response.created", response: { id: "late-caption", metadata: request.response.metadata } });
+  await f.delta("late-caption", 1);
+  assert.deepEqual(f.audio, []);
+  assert.ok(f.socket.sent.some(e => e.type === "response.cancel" && e.response_id === "late-caption"));
+});
+
+test("caption fallback queues distinct speakers until the active response finishes", async (t) => {
+  const f = await turnFixture(t);
+  f.runtime.appendCaption({ speaker: "Olena", text: "Atlas, explain the API?" });
+  f.runtime.appendCaption({ speaker: "Bob", text: "Atlas, explain the deployment?" });
+  await f.clock.advance(1200, f.runtime);
+  const request = f.socket.sent.find(e => e.type === "response.create");
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 1);
+  await f.emit({ type: "response.created", response: { id: "first-caption", metadata: request.response.metadata } });
+  await f.done("first-caption");
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 2);
+});
+
+test("caption/audio dedupe tolerates wake spelling and a minor ASR revision", async (t) => {
+  const transcripts = [];
+  const f = await turnFixture(t, { onTranscript: e => transcripts.push(e) });
+  f.runtime.appendCaption({ speaker: "Olena", text: "Атлас, can you explain the deployment plan?" });
+  await f.clock.advance(1200, f.runtime);
+  await f.transcript("Atlas, could you explain the deployment plan?");
+  assert.equal(transcripts.length, 1);
+});
+
+test("partial audio transcription keeps repeated caption updates as hints", async (t) => {
+  const f = await turnFixture(t);
+  const caption = { speaker: "Olena", text: "Atlas, can you explain the deployment plan?" };
+  f.runtime.appendCaption(caption);
+  await f.emit({ type: "conversation.item.input_audio_transcription.updated", item_id: "partial-audio", transcript: caption.text });
+  await f.clock.advance(300, f.runtime);
+  f.runtime.appendCaption(caption);
+  await f.clock.advance(1200, f.runtime);
+  assert.equal(f.socket.sent.filter(e => e.type === "response.create").length, 0);
+});
+
 for (const provider of ["openai", "grok"]) {
   for (const busy of [false, true]) {
     for (const text of ["SILENCE", "Тишина.", "молчу", "мовчу", "мовчання", "молчание", "(silence)", "[silence]", "*…[silence]!", '"silence"', "stay silent", "staying silent", "I'll stay silent", "I will stay silent", "I'll remain silent", "remaining silent", "no response", "Silence. Actually, the API…"]) {
@@ -144,7 +624,11 @@ for (const provider of ["openai", "grok"]) {
         assert.deepEqual(f.audio, []); assert.deepEqual(f.hands, []); assert.deepEqual(mirrored, []);
         assert.equal(f.runtime.heldResponse, null);
         assert.ok(!f.runtime.responses.get("silent").audioPlayed);
-        assert.ok(f.socket.sent.some(e => e.type === "response.cancel" && e.response_id === "silent"));
+        assert.equal(f.runtime.responses.get("silent").cancelled, true);
+        // Exact markers remain ambiguous until response.done: generation has
+        // already ended, so only the buffered audio is cancelled locally.
+        assert.equal(f.socket.sent.some(e => e.type === "response.cancel" && e.response_id === "silent"),
+          text === "Silence. Actually, the API…");
       });
     }
   }
@@ -204,7 +688,8 @@ for (const provider of ["openai", "grok"]) {
     test(`${provider}: transcript at 900 ms controls playback and hand (busy=${busy}, silence=${silent})`, async (t) => {
       const f = await turnFixture(t, { provider });
       if (busy) await f.emit({ type: "input_audio_buffer.speech_started" });
-      await f.transcript("Atlas, explain"); await f.created("late");
+      if (busy) await proactive(f); else await f.transcript("Atlas, explain");
+      await f.created("late");
       const bytes = f.runtime.provider.outputRate;
       await smallAudio(f, "late", 1, bytes); await smallAudio(f, "late", 2, bytes);
       assert.deepEqual(f.audio, []); assert.deepEqual(f.hands, []);
@@ -312,7 +797,7 @@ test("late silence never raises a hand and a new real answer wins", async (t) =>
   assert.deepEqual(f.hands, []);
   await outputText(f, "silent", "[Silence]. Actually, here is something");
   assert.equal(f.runtime.heldResponse, null); assert.deepEqual(f.hands, []);
-  await f.transcript("Atlas, explain again"); await f.created("real"); await smallAudio(f, "real", 2);
+  await proactive(f); await f.created("real"); await smallAudio(f, "real", 2);
   assert.deepEqual(f.hands, []);
   await outputText(f, "real", "The API returns a response"); await f.done("real");
   await f.transcript("Atlas, speak");
@@ -345,7 +830,7 @@ for (const completed of [false, true]) for (const action of ["close", "disconnec
 test("busy answer raises hand, streams into hold, and invite cancels its own response", async (t) => {
   const f = await turnFixture(t);
   await f.emit({ type: "input_audio_buffer.speech_started" });
-  await f.transcript("Atlas, explain this");
+  await proactive(f);
   await f.created("answer"); await f.delta("answer", 1); await f.delta("answer", 2); await f.done("answer");
   assert.deepEqual(f.audio, []); assert.deepEqual(f.hands, ["up"]);
   await f.emit({ type: "input_audio_buffer.speech_stopped" });
@@ -386,7 +871,7 @@ test(`${mode}: fast answers to completed questions do not hold on the question's
 test("held answer expires and rejects later deltas", async (t) => {
   const f = await turnFixture(t, { holdTimeoutMs: 500 });
   await f.emit({ type: "input_audio_buffer.speech_started" });
-  await f.transcript("Atlas, explain this"); await f.created("answer"); await f.delta("answer", 1);
+  await proactive(f); await f.created("answer"); await f.delta("answer", 1);
   await f.clock.advance(500, f.runtime); await f.delta("answer", 2);
   assert.deepEqual(f.audio, []); assert.deepEqual(f.hands, ["up", "down"]);
 });
@@ -424,7 +909,7 @@ for (const mode of ["passive", "active", "unrestricted"]) {
   test(`${mode}: invite response arriving before transcript is cancelled without replacing held audio`, async (t) => {
     const f = await turnFixture(t, { mode });
     await f.emit({ type: "input_audio_buffer.speech_started" });
-    await f.transcript("Atlas, explain"); await f.created("held"); await f.delta("held", 1); await f.done("held");
+    await proactive(f); await f.created("held"); await f.delta("held", 1); await f.done("held");
     await f.created("invite"); await f.delta("invite", 2);
     await f.transcript("Атлас, давай"); await f.done("invite");
     assert.deepEqual(f.audio, [1]); assert.deepEqual(f.hands, ["up", "down"]);
@@ -432,11 +917,11 @@ for (const mode of ["passive", "active", "unrestricted"]) {
   });
 }
 
-test("new allowed answer replaces a held answer without lowering hand", async (t) => {
+test("new proactive answer replaces a held answer without lowering hand", async (t) => {
   const f = await turnFixture(t);
   await f.emit({ type: "input_audio_buffer.speech_started" });
-  await f.transcript("Atlas, explain"); await f.created("old"); await f.delta("old", 1);
-  await f.transcript("Atlas, explain something else"); await f.created("new"); await f.delta("new", 2);
+  await proactive(f); await f.created("old"); await f.delta("old", 1);
+  await proactive(f, "Explain something else"); await f.created("new"); await f.delta("new", 2);
   await f.delta("old", 3); await f.done("old"); await f.delta("new", 4); await f.done("new");
   assert.deepEqual(f.hands, ["up"]);
   await f.transcript("Atlas, your turn");
@@ -448,16 +933,17 @@ test("stop during generation cancels only named turns and drops held answer", as
   await f.transcript("Atlas, explain"); await f.clock.advance(1201, f.runtime);
   await f.created("playing"); await f.delta("playing", 1);
   await f.emit({ type: "input_audio_buffer.speech_started" });
-  await f.transcript("Atlas, another question"); await f.created("held"); await f.delta("held", 2);
+  await proactive(f); await f.created("held"); await f.delta("held", 2);
   await f.transcript("Атлас, зачекай"); await f.delta("playing", 3); await f.delta("held", 4);
   assert.equal(f.barges(), 1); assert.deepEqual(f.audio, [1]); assert.deepEqual(f.hands, ["up", "down"]);
-  for (const id of ["playing", "held"]) assert.ok(f.socket.sent.some(e => e.type === "response.cancel" && e.response_id === id));
+  for (const id of ["playing", "held"]) assert.equal(f.runtime.responses.get(id).cancelled, true);
+  assert.deepEqual(f.socket.sent.filter(e => e.type === "response.cancel").map(e => e.response_id), ["held"]);
 });
 
-test("allowed reply waits for prior playback and starts without a hand if room stays quiet", async (t) => {
+test("proactive reply waits for prior playback and starts without a hand if room stays quiet", async (t) => {
   const f = await turnFixture(t, { roomQuietGraceMs: 0 });
   await f.transcript("Atlas, explain"); await f.created("first"); await f.delta("first", 1);
-  await f.transcript("Atlas, another question"); await f.created("second"); await f.delta("second", 2); await f.done("second");
+  await proactive(f); await f.created("second"); await f.delta("second", 2); await f.done("second");
   assert.deepEqual(f.audio, [1]); assert.deepEqual(f.hands, []);
   await f.done("first"); await f.clock.advance(1100, f.runtime);
   assert.deepEqual(f.audio, [1, 2]); assert.deepEqual(f.hands, []);
@@ -466,7 +952,7 @@ test("allowed reply waits for prior playback and starts without a hand if room s
 test("queued reply raises hand if room becomes busy before prior playback ends", async (t) => {
   const f = await turnFixture(t, { roomQuietGraceMs: 0 });
   await f.transcript("Atlas, explain"); await f.created("first"); await f.delta("first", 1); await f.done("first");
-  await f.transcript("Atlas, another question"); await f.created("second"); await f.delta("second", 2); await f.done("second");
+  await proactive(f); await f.created("second"); await f.delta("second", 2); await f.done("second");
   await f.emit({ type: "input_audio_buffer.speech_started" }); await f.clock.advance(1100, f.runtime);
   assert.deepEqual(f.audio, [1]); assert.deepEqual(f.hands, ["up"]);
 });
@@ -474,7 +960,7 @@ test("queued reply raises hand if room becomes busy before prior playback ends",
 test("invite before generation finishes releases all subsequent deltas in order", async (t) => {
   const f = await turnFixture(t);
   await f.emit({ type: "input_audio_buffer.speech_started" });
-  await f.transcript("Atlas, explain"); await f.created("held"); await f.delta("held", 1);
+  await proactive(f); await f.created("held"); await f.delta("held", 1);
   await f.transcript("Atlas, go ahead"); await f.created("invite");
   await f.delta("held", 2); await f.done("invite"); await f.delta("held", 3); await f.done("held");
   assert.deepEqual(f.audio, [1, 2, 3]); assert.deepEqual(f.hands, ["up", "down"]);
@@ -483,7 +969,7 @@ test("invite before generation finishes releases all subsequent deltas in order"
 test("binary provider output follows hold and cancellation policy", async (t) => {
   const f = await turnFixture(t, { provider: "grok" });
   await f.emit({ type: "input_audio_buffer.speech_started" });
-  await f.transcript("Atlas, explain"); await f.created("held");
+  await proactive(f); await f.created("held");
   f.socket.emit("message", Buffer.alloc(100, 1), true); await f.runtime.eventQueue;
   assert.deepEqual(f.hands, []);
   await outputText(f, "held", "Here is the answer");
@@ -496,7 +982,7 @@ test("binary provider output follows hold and cancellation policy", async (t) =>
 test("disconnect drops held output and lowers hand before reconnect", async (t) => {
   const f = await turnFixture(t);
   await f.emit({ type: "input_audio_buffer.speech_started" });
-  await f.transcript("Atlas, explain"); await f.created("held"); await f.delta("held", 1);
+  await proactive(f); await f.created("held"); await f.delta("held", 1);
   f.socket.close(1006, "network drop"); await f.runtime.eventQueue;
   assert.deepEqual(f.hands, ["up", "down"]);
   await f.clock.advance(130_000, f.runtime); assert.deepEqual(f.audio, []);
@@ -538,9 +1024,9 @@ test("stop clears a tool continuation permission already awaiting response.creat
   await f.done("tool");
   await new Promise(resolve => setImmediate(resolve));
   await f.runtime.eventQueue;
-  assert.equal(f.runtime.forceNextResponse, true);
+  assert.equal(f.runtime.responseRequest.forced, true);
   await f.transcript("Atlas, stop");
-  assert.equal(f.runtime.forceNextResponse, false);
+  assert.equal(f.runtime.responseRequest.invalidated, true);
   await f.created("late-answer"); await f.delta("late-answer", 9);
   assert.deepEqual(f.audio, []);
 });
@@ -580,7 +1066,7 @@ for (const text of ["Atlas, don't speak yet", "Atlas, not yet, speak later", "А
   test(`negated invite keeps answer held: ${text}`, async (t) => {
     const f = await turnFixture(t);
     await f.emit({ type: "input_audio_buffer.speech_started" });
-    await f.transcript("Atlas, explain"); await f.created("held"); await f.delta("held", 1); await f.done("held");
+    await proactive(f); await f.created("held"); await f.delta("held", 1); await f.done("held");
     await f.transcript(text); await f.created("negation"); await f.delta("negation", 2);
     assert.deepEqual(f.audio, []); assert.deepEqual(f.hands, ["up"]);
     assert.equal(f.runtime.heldResponse?.id, "held");
@@ -608,7 +1094,7 @@ test("tool events from a cancelled response cannot run the harness in active mod
 test("closing a held answer lowers hand and clears turn timers", async (t) => {
   const f = await turnFixture(t);
   await f.emit({ type: "input_audio_buffer.speech_started" });
-  await f.transcript("Atlas, explain"); await f.created("held"); await f.delta("held", 1);
+  await proactive(f); await f.created("held"); await f.delta("held", 1);
   await f.runtime.close(); await f.clock.advance(130_000, f.runtime);
   assert.deepEqual(f.hands, ["up", "down"]); assert.deepEqual(f.audio, []);
 });
@@ -616,7 +1102,7 @@ test("closing a held answer lowers hand and clears turn timers", async (t) => {
 test("a dismissal does not release a held answer", async (t) => {
   const f = await turnFixture(t);
   await f.emit({ type: "input_audio_buffer.speech_started" });
-  await f.transcript("Atlas, explain"); await f.created("held"); await f.delta("held", 1); await f.done("held");
+  await proactive(f); await f.created("held"); await f.delta("held", 1); await f.done("held");
   await f.transcript("Атлас, не отвечай"); await f.created("dismissal"); await f.delta("dismissal", 2);
   assert.deepEqual(f.audio, []); assert.deepEqual(f.hands, ["up"]);
   assert.ok(f.socket.sent.some(e => e.type === "response.cancel" && e.response_id === "dismissal"));
@@ -817,7 +1303,7 @@ test("Grok provider uses its current speech-to-speech session shape", async () =
 });
 
 for (const provider of ["openai", "grok"]) {
-  test(`${provider}: search_code returns local results and preserves busy-room holds`, async (t) => {
+  test(`${provider}: search_code returns local results and keeps addressed permission`, async (t) => {
     const queries = [];
     const f = await turnFixture(t, {
       provider, harnessEnabled: true,
@@ -837,7 +1323,8 @@ for (const provider of ["openai", "grok"]) {
     await f.emit({ type: "input_audio_buffer.speech_started" });
     await f.created("answer"); await f.delta("answer", 1); await f.done("answer");
     assert.deepEqual(f.audio, []); assert.deepEqual(f.hands, ["up"]);
-    await f.transcript("Atlas, answer");
+    await f.emit({ type: "input_audio_buffer.speech_stopped" });
+    await f.clock.advance(1800, f.runtime);
     assert.deepEqual(f.audio, [1]); assert.deepEqual(f.hands, ["up", "down"]);
   });
 }
@@ -892,8 +1379,9 @@ for (const provider of ["openai", "grok"]) test(`${provider}: chat tool waits fo
   assert.equal(JSON.parse(f.socket.sent.find(e => e.item?.call_id === "chat1").item.output), "sent");
   await f.emit({ type: "input_audio_buffer.speech_started" });
   await f.created("confirmation"); await f.delta("confirmation", 1); await f.done("confirmation");
-  assert.deepEqual(f.audio, []);
-  await f.transcript("Atlas, go ahead"); assert.deepEqual(f.audio, [1]);
+  assert.deepEqual(f.audio, []); assert.deepEqual(f.hands, ["up"]);
+  await f.transcript("Atlas, go ahead");
+  assert.deepEqual(f.audio, [1]); assert.deepEqual(f.hands, ["up", "down"]);
 });
 
 for (const failure of ["throw", "false", "invalid"]) test(`chat tool returns short error: ${failure}`, async (t) => {
@@ -923,7 +1411,8 @@ for (const outcome of ["released", "expired", "ambient", "silence", "tool-only",
   const utterances = [];
   const f = await turnFixture(t, { holdTimeoutMs: 3000, onAgentUtterance: e => utterances.push(e) });
   if (["released", "expired"].includes(outcome)) await f.emit({ type: "input_audio_buffer.speech_started" });
-  await f.transcript(outcome === "ambient" ? "Someone else, explain" : "Atlas, explain");
+  if (["released", "expired"].includes(outcome)) await proactive(f);
+  else await f.transcript(outcome === "ambient" ? "Someone else, explain" : "Atlas, explain");
   await f.created("speech"); if (outcome !== "tool-only") await f.delta("speech", 1, null);
   await f.emit({ type: "response.output_audio_transcript.done", response_id: "speech", transcript: outcome === "silence" ? "SILENCE" : "Hello room." });
   if (outcome === "cancelled") await f.emit({ type: "response.done", response: { id: "speech", status: "cancelled" } });
@@ -1133,14 +1622,14 @@ test("final transcript after a debounced partial still invites a held answer and
   const records = [];
   const f = await turnFixture(t, { onTranscript: (entry) => records.push(entry.text) });
   await f.emit({ type: "input_audio_buffer.speech_started" });
-  await f.transcript("Atlas, what's the API?"); await f.created("held"); await f.delta("held", 3); await f.done("held");
+  await proactive(f, "What's the API?"); await f.created("held"); await f.delta("held", 3); await f.done("held");
   assert.deepEqual(f.hands, ["up"]);
   await partial(f, "inv", "Атлас,");
   await f.clock.advance(350, f.runtime);
   await final(f, "inv", "Атлас, отвечай");
   assert.deepEqual(f.audio, [3]);
   assert.equal(f.runtime.heldResponse, null);
-  assert.deepEqual(records, ["Atlas, what's the API?", "Атлас, отвечай"]);
+  assert.deepEqual(records, ["What's the API?", "Атлас, отвечай"]);
 });
 
 test("final transcript after a debounced partial still stops playback", async (t) => {
@@ -1176,7 +1665,7 @@ for (const order of ["after-final", "before-final"]) {
   test(`a punctuated final of an invite never grants permission (${order} auto-response)`, async (t) => {
     const f = await turnFixture(t);
     await f.emit({ type: "input_audio_buffer.speech_started" });
-    await f.transcript("Atlas, what's the API?"); await f.created("held"); await f.delta("held", 3); await f.done("held");
+    await proactive(f); await f.created("held"); await f.delta("held", 3); await f.done("held");
     await partial(f, "inv", "Атлас, отвечай");
     await f.clock.advance(350, f.runtime);
     assert.deepEqual(f.audio, [3]);
@@ -1196,7 +1685,7 @@ for (const command of ["Атлас, отвечай", "Atlas, stop"]) {
     let release; let block = false;
     const f = await turnFixture(t, { onTranscript: async () => { if (block) await new Promise(resolve => { release = resolve; }); } });
     await f.emit({ type: "input_audio_buffer.speech_started" });
-    await f.transcript("Atlas, what's the API?"); await f.created("held"); await f.delta("held", 3); await f.done("held");
+    await proactive(f); await f.created("held"); await f.delta("held", 3); await f.done("held");
     await f.emit({ type: "input_audio_buffer.speech_stopped" });
     await f.clock.advance(2000, f.runtime);
     block = true;

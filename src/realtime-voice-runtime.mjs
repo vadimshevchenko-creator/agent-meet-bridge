@@ -8,6 +8,29 @@ const SILENCE_MARKERS = [
   "i'll stay silent", "i will stay silent", "i'll remain silent", "remaining silent", "no response",
 ];
 const SPEECH_GATE_TIMEOUT_MS = 1500;
+const CAPTION_DEBOUNCE_MS = 1200;
+const AUDIO_HEALTH_WINDOW_MS = 5000;
+
+// Compare whole utterances, not just their shared wake word.
+function sameUtterance(left, right, names = [], fuzzy = false) {
+  const normalize = value => String(value).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const foldNames = value => {
+    let text = ` ${normalize(value)} `;
+    for (const name of names.slice(1)) text = text.replaceAll(` ${normalize(name)} `, ` ${normalize(names[0])} `);
+    return text.trim();
+  };
+  const a = foldNames(left);
+  const b = foldNames(right);
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) < 12) return false;
+  if (a.startsWith(b + " ") || b.startsWith(a + " ")) return true;
+  if (!fuzzy) return false;
+  const wordsA = comparableWords(a);
+  const wordsB = comparableWords(b);
+  if (Math.min(wordsA.size, wordsB.size) < 6) return false;
+  const shared = [...wordsA].filter(word => wordsB.has(word)).length;
+  return shared / Math.max(wordsA.size, wordsB.size) >= 0.85;
+}
 
 function silenceTextState(text, { final = false } = {}) {
   const normalized = String(text).toLowerCase().replace(/[’‘]/gu, "'")
@@ -172,6 +195,7 @@ export class RealtimeVoiceRuntime {
     reasoningEffort,
     instructions,
     agentName,
+    agentDisplayName = agentName,
     agentNameAliases = parseNameAliases(),
     mode,
     harnessEnabled = false,
@@ -192,7 +216,7 @@ export class RealtimeVoiceRuntime {
     reconnectMaxDelayMs = 30_000,
     maxBufferedAudioBytes,
     startupTimeoutMs = 15_000,
-    roomQuietGraceMs = 1200,
+    roomQuietGraceMs = 1800,
     holdTimeoutMs = 120_000,
     now = Date.now,
     timers = { setTimeout, clearTimeout },
@@ -207,7 +231,11 @@ export class RealtimeVoiceRuntime {
     this.reasoningEffort = reasoningEffort;
     this.instructions = instructions;
     this.agentName = agentName;
-    this.agentNameAliases = agentNameAliases;
+    this.agentDisplayName = agentDisplayName;
+    this.agentNameAliases = [...new Set([
+      ...agentNameAliases,
+      ...(/^atlas$/iu.test(agentName) ? ["Атлас", "Atlass", "Atlus", "Отлас"] : []),
+    ])];
     this.mode = mode;
     this.harnessEnabled = harnessEnabled;
     this.onAudio = onAudio;
@@ -220,6 +248,9 @@ export class RealtimeVoiceRuntime {
     this.holdTimeoutMs = holdTimeoutMs;
     this.roomSpeaking = false;
     this.roomBusyUntil = 0;
+    this.roomSpeechItem = null;
+    this.echoAudioItems = new Set();
+    this.quietTimer = null;
     this.responses = new Map();
     this.heldResponse = null;
     this.playingResponse = null;
@@ -250,6 +281,11 @@ export class RealtimeVoiceRuntime {
     this.audioBufferBytes = 0;
     this.currentResponse = null;
     this.pendingResponsePermission = null;
+    this.pendingResponseAddressed = false;
+    this.activeResponseId = null;
+    this.responseRequests = [];
+    this.responseRequest = null;
+    this.responseRequestSequence = 0;
     this.followupUntil = 0;
     this.followupSpeaker = null;
     this.forceNextResponse = false;
@@ -262,6 +298,12 @@ export class RealtimeVoiceRuntime {
     this.conversationId = null;
     this.startup = null;
     this.captionHints = [];
+    this.pendingCaptions = new Map();
+    this.recentInputTurns = [];
+    this.lastAudibleAudioAt = -Infinity;
+    this.captionSequence = 0;
+    this.captionResponses = [];
+    this.captionResponseRequested = null;
     this.eventQueue = Promise.resolve();
   }
 
@@ -284,6 +326,13 @@ export class RealtimeVoiceRuntime {
   appendAudio(pcmBytes, { sampleRate = 48_000 } = {}) {
     if (!pcmBytes?.length || this.closing) return false;
     let audio = Buffer.from(pcmBytes);
+    for (let offset = 0; offset + 1 < audio.length; offset += 2) {
+      if (Math.abs(audio.readInt16LE(offset)) < 256) continue;
+      this.lastAudibleAudioAt = this.now();
+      this.#clearPendingCaptions();
+      this.#discardQueuedCaptions();
+      break;
+    }
     if (sampleRate === 48_000 && this.provider.inputRate === 24_000) {
       audio = downsample48kTo24k(audio);
     } else if (sampleRate !== this.provider.inputRate) {
@@ -306,12 +355,153 @@ export class RealtimeVoiceRuntime {
       ? String(caption.speaker ?? "Meeting").replace(/\s+/g, " ").trim().slice(0, 80) || "Meeting"
       : "Meeting";
     const clean = String(text ?? "").replace(/\s+/g, " ").trim();
-    if (!clean || speaker === "Meeting" || speaker.toLowerCase() === this.agentName.toLowerCase()) return false;
-    const now = Date.now();
+    const selfNames = [this.agentName, this.agentDisplayName, `${this.agentName} Bot`]
+      .map(name => String(name ?? "").trim().toLowerCase());
+    if (this.closing || !clean || selfNames.includes(speaker.toLowerCase())) return false;
+    if (this.#isAssistantEcho(clean, speaker)) return false;
+    const now = this.now();
     this.captionHints = this.captionHints.filter((hint) => now - hint.at < 12_000);
     this.captionHints.push({ speaker, text: clean, at: now });
     if (this.captionHints.length > 20) this.captionHints.splice(0, this.captionHints.length - 20);
+    if (!this.connected || now - this.lastAudibleAudioAt < AUDIO_HEALTH_WINDOW_MS) return true;
+    if (this.#matchingInputTurn(clean, speaker)) return true;
+    const previous = this.pendingCaptions.get(speaker);
+    if (previous?.text === clean) return true;
+    this.timers.clearTimeout(previous?.timer);
+    const candidate = { speaker, text: clean };
+    candidate.timer = this.timers.setTimeout(() => this.#enqueue(async () => {
+      if (this.pendingCaptions.get(speaker) !== candidate) return;
+      this.pendingCaptions.delete(speaker);
+      if (!this.connected || this.closing || this.now() - this.lastAudibleAudioAt < AUDIO_HEALTH_WINDOW_MS ||
+        this.#matchingInputTurn(clean, speaker) || this.#isAssistantEcho(clean, speaker)) return;
+      const key = `caption-${++this.captionSequence}`;
+      await this.#handleInputItem(key, clean, { final: true, source: "caption", speaker });
+      const item = this.processedInputItems.get(key);
+      if (!item?.granted || item.control) return;
+      this.captionResponses.push({ key, speaker, text: clean, addressed: item.addressed });
+      this.#drainCaptionResponses();
+    }), CAPTION_DEBOUNCE_MS);
+    candidate.timer?.unref?.();
+    this.pendingCaptions.set(speaker, candidate);
     return true;
+  }
+
+  #clearPendingCaptions() {
+    for (const candidate of this.pendingCaptions.values()) this.timers.clearTimeout(candidate.timer);
+    this.pendingCaptions.clear();
+  }
+
+  #isAssistantEcho(text, speaker) {
+    const now = this.now();
+    const recent = [...this.responses.values()].filter(response => response.audioPlayed &&
+      now < (response.playbackUntil ?? 0) + 10_000);
+    if (/^(?:ви|вы|you)$/iu.test(speaker ?? "") &&
+      recent.some(response => now < response.playbackUntil + 3000)) return true;
+    const words = comparableWords(text);
+    if (words.size < 3) return false;
+    return recent.some(response => [...(response.audioTranscripts?.values() ?? [])].some(transcript => {
+      const spoken = comparableWords(transcript);
+      return [...words].filter(word => spoken.has(word)).length / words.size >= 0.8;
+    }));
+  }
+
+  #ignoreAudioEcho(key) {
+    this.echoAudioItems.add(key);
+    if (this.echoAudioItems.size > 128) this.echoAudioItems.delete(this.echoAudioItems.values().next().value);
+    this.timers.clearTimeout(this.transcriptionTimers.get(key));
+    this.transcriptionTimers.delete(key);
+    this.latestTranscriptions.delete(key);
+    // Undo only this VAD turn's occupancy; a different participant can still
+    // be speaking when a delayed echo transcript arrives.
+    if (!this.roomSpeechItem || this.roomSpeechItem === key) {
+      this.roomSpeaking = false;
+      this.roomBusyUntil = 0;
+      this.#scheduleQuietRelease();
+    }
+    this.#suppressControlResponse();
+  }
+
+  #scheduleQuietRelease() {
+    this.timers.clearTimeout(this.quietTimer);
+    const waiting = this.heldResponse?.toolFollowup ? this.heldResponse : this.#pendingToolRequest()?.owner;
+    if (this.roomSpeaking || !waiting || waiting.explicitHold || this.#isPlaying()) return;
+    this.quietTimer = this.timers.setTimeout(() => this.#enqueue(async () => {
+      await this.#drainHeld();
+      if (this.#pendingToolRequest() && !this.#roomBusy()) await this.#setHand(false);
+      if (this.#roomBusy()) this.#scheduleQuietRelease();
+    }), Math.max(1, this.roomBusyUntil - this.now(), this.pendingCaptions.size ? this.roomQuietGraceMs : 0));
+    this.quietTimer?.unref?.();
+  }
+
+  #pendingToolRequest() {
+    return [this.responseRequest, ...this.responseRequests].find(request =>
+      request?.owner && !request.invalidated && !this.#toolWorkStale(request.owner));
+  }
+
+  #matchingInputTurn(text, speaker, source) {
+    this.recentInputTurns = this.recentInputTurns.filter(turn => this.now() - turn.at < 12_000);
+    return this.recentInputTurns.find(turn => (!source || turn.source === source) &&
+      (speaker === "Meeting" || turn.speaker === "Meeting" || speaker === turn.speaker) &&
+      addressedCommandKind(text, this.agentName, this.agentNameAliases) === addressedCommandKind(turn.text, this.agentName, this.agentNameAliases) &&
+      sameUtterance(text, turn.text, [this.agentName, ...this.agentNameAliases], Boolean(source) || turn.source === "audio"));
+  }
+
+  #drainCaptionResponses() {
+    if (this.now() - this.lastAudibleAudioAt < AUDIO_HEALTH_WINDOW_MS) {
+      this.#discardQueuedCaptions();
+      return;
+    }
+    if (!this.connected || this.closing || this.captionResponseRequested ||
+      this.activeResponseId || this.responseRequest || this.responseRequests.length) return;
+    const turn = this.captionResponses.shift();
+    if (!turn) return;
+    this.captionResponseRequested = turn.key;
+    this.#send({ type: "conversation.item.create", item: {
+      type: "message", role: "user", content: [{ type: "input_text", text: `${turn.speaker}: ${turn.text}` }],
+    } });
+    this.#requestResponse({ type: "response.create", response: { metadata: { caption_turn: turn.key } } },
+      { addressed: turn.addressed, captionTurn: turn.key, text: turn.text, speaker: turn.speaker });
+  }
+
+  #discardQueuedCaptions(matches = () => true) {
+    const keys = new Set();
+    this.captionResponses = this.captionResponses.filter(turn => {
+      if (!matches(turn)) return true;
+      keys.add(turn.key);
+      return false;
+    });
+    this.responseRequests = this.responseRequests.filter(request => {
+      if (!request.captionTurn || !matches(request)) return true;
+      keys.add(request.captionTurn);
+      return false;
+    });
+    if (keys.has(this.captionResponseRequested)) this.captionResponseRequested = null;
+    // These turns were recorded as context, but never answered. Let audio own
+    // their permission instead of treating its transcription as a duplicate.
+    this.recentInputTurns = this.recentInputTurns.filter(turn => !keys.has(turn.key));
+    return keys.size > 0;
+  }
+
+  #requestResponse(event, permission = {}) {
+    const id = `voice-${++this.responseRequestSequence}`;
+    this.responseRequests.push({ event: { ...event, event_id: id, response: {
+      ...event.response, metadata: { ...event.response?.metadata, voice_request: id },
+    } }, ...permission });
+    this.#drainResponseRequests();
+  }
+
+  #drainResponseRequests() {
+    if (!this.connected || this.closing || this.activeResponseId || this.responseRequest) return;
+    let request;
+    while ((request = this.responseRequests.shift())) {
+      if (request.invalidated || (request.owner && this.#toolWorkStale(request.owner))) {
+        if (request.owner) this.logger.debug?.(`[voice] tool-result invalidated response=${request.owner.id ?? "unknown"} reason=${request.owner.toolInvalidationReason ?? "stale-session-or-response"}`);
+        continue;
+      }
+      this.responseRequest = request;
+      this.#send(request.event);
+      return;
+    }
   }
 
   announce(text) {
@@ -320,18 +510,24 @@ export class RealtimeVoiceRuntime {
 
   async speak(text, options = {}) {
     if (!this.connected) throw new Error(`${this.provider.id} realtime is not connected`);
-    this.forceNextResponse = true;
-    this.operatorNextResponse = true;
     for (const event of this.provider.speakEvents(String(text).slice(0, 2_000), options)) {
-      this.#send(event);
+      if (event.type === "response.create") this.#requestResponse(event, { forced: true, operator: true, addressed: true });
+      else {
+        this.forceNextResponse = true;
+        this.operatorNextResponse = true;
+        this.#send(event);
+      }
     }
   }
 
   async close() {
     this.closing = true;
+    this.#clearPendingCaptions();
     this.#invalidateToolWork();
+    this.echoAudioItems.clear();
     this.processedInputItems.clear();
     this.timers.clearTimeout(this.playbackTimer);
+    this.timers.clearTimeout(this.quietTimer);
     await this.#dropHeld();
     for (const response of this.responses.values()) {
       clearTimeout(response.cleanupTimer);
@@ -339,6 +535,8 @@ export class RealtimeVoiceRuntime {
     }
     this.responses.clear();
     this.currentResponse = null;
+    this.activeResponseId = null;
+    this.responseRequest = null;
     this.playingResponse = null;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
@@ -432,6 +630,10 @@ export class RealtimeVoiceRuntime {
   #handleClose(socket, code, reason) {
     if (this.socket !== socket) return;
     this.#invalidateToolWork();
+    this.echoAudioItems.clear();
+    this.#clearPendingCaptions();
+    this.recentInputTurns = [];
+    this.lastAudibleAudioAt = -Infinity;
     this.socket = null;
     this.sessionReady = false;
     this.#enqueue(async () => {
@@ -444,6 +646,8 @@ export class RealtimeVoiceRuntime {
       }
       this.responses.clear();
       this.currentResponse = null;
+      this.activeResponseId = null;
+      this.responseRequest = null;
       this.playingResponse = null;
       this.playbackUntil = 0;
       this.pendingResponsePermission = null;
@@ -504,6 +708,16 @@ export class RealtimeVoiceRuntime {
 
   async #handleEvent(event) {
     if (event.type === "error") {
+      if (event.error?.code === "conversation_already_has_active_response") {
+        const request = this.responseRequest;
+        if (request && (!event.error.event_id || event.error.event_id === request.event.event_id)) {
+          this.responseRequest = null;
+          if (!request.invalidated) this.responseRequests.unshift(request);
+        }
+        this.activeResponseId ??= event.error?.message?.match(/in progress:\s*([\w-]+)/u)?.[1] ?? "unknown-active-response";
+        this.logger.debug?.(`[voice] response.create deferred until active response ${this.activeResponseId} finishes`);
+        return;
+      }
       const error = new Error(event.error?.message ?? JSON.stringify(event));
       this.startup?.reject(error);
       throw error;
@@ -514,12 +728,17 @@ export class RealtimeVoiceRuntime {
       return;
     }
     if (event.type === "input_audio_buffer.speech_started") {
+      if (event.item_id && this.echoAudioItems.has(event.item_id)) return;
+      if (!event.item_id) this.echoAudioItems.delete("current");
       this.roomSpeaking = true;
+      this.roomSpeechItem = event.item_id ?? null;
       return;
     }
     if (event.type === "input_audio_buffer.speech_stopped") {
+      if (this.echoAudioItems.has(event.item_id ?? "current")) return;
       this.roomSpeaking = false;
       this.roomBusyUntil = this.now() + this.roomQuietGraceMs;
+      this.#scheduleQuietRelease();
       return;
     }
     if (
@@ -536,8 +755,13 @@ export class RealtimeVoiceRuntime {
       return;
     }
     if (event.type === "conversation.item.input_audio_transcription.updated") {
-      this.roomBusyUntil = this.now() + this.roomQuietGraceMs;
       const key = event.item_id ?? "current";
+      if (this.#isAssistantEcho(transcriptText(event))) {
+        this.#ignoreAudioEcho(key);
+        return;
+      }
+      this.roomBusyUntil = this.now() + this.roomQuietGraceMs;
+      this.#scheduleQuietRelease();
       this.latestTranscriptions.set(key, transcriptText(event));
       this.timers.clearTimeout(this.transcriptionTimers.get(key));
       const timer = this.timers.setTimeout(() => {
@@ -551,18 +775,32 @@ export class RealtimeVoiceRuntime {
       return;
     }
     if (event.type === "response.created") {
-      const forced = this.forceNextResponse;
+      this.activeResponseId = event.response?.id;
+      const request = event.response?.metadata?.voice_request === this.responseRequest?.event.event_id
+        ? this.responseRequest : null;
+      if (request) this.responseRequest = null;
+      const captionTurn = event.response?.metadata?.caption_turn;
+      const captionAllowed = Boolean(captionTurn && captionTurn === this.captionResponseRequested);
+      if (captionTurn === this.captionResponseRequested) this.captionResponseRequested = null;
+      const forced = (!request?.invalidated && request?.forced) || this.forceNextResponse;
       this.forceNextResponse = false;
-      const predecided = forced || this.pendingResponsePermission !== null ||
+      const predecided = Boolean(captionTurn) || forced || this.pendingResponsePermission !== null ||
         (this.mode !== "passive" && !this.heldResponse && !this.#isPlaying() && !this.#roomBusy());
-      const allowed = forced || (this.pendingResponsePermission ?? this.mode !== "passive");
-      this.pendingResponsePermission = null;
+      const allowed = request?.invalidated ? false : captionTurn ? captionAllowed : forced || (this.pendingResponsePermission ?? this.mode !== "passive");
+      const addressed = request?.addressed ?? this.pendingResponseAddressed;
+      if (!request && !captionTurn) this.pendingResponseAddressed = false;
+      if (!request && !captionTurn) this.pendingResponsePermission = null;
       clearTimeout(this.currentResponse?.cleanupTimer);
       this.currentResponse = {
         id: event.response?.id,
-        decided: predecided,
+        captionTurn,
+        decided: predecided || Boolean(request),
         allowed,
-        operator: this.operatorNextResponse,
+        addressed,
+        toolFollowup: Boolean(request?.owner),
+        invited: Boolean(request?.owner?.invited),
+        explicitHold: Boolean(request?.owner?.explicitHold),
+        operator: request?.operator || this.operatorNextResponse,
         forced,
         speechState: forced ? "speech" : "pending",
         gateAudio: [],
@@ -585,8 +823,13 @@ export class RealtimeVoiceRuntime {
           this.responses.delete(id);
         }
       }
-      if (predecided && !allowed && this.connected) {
+      if (this.currentResponse.decided && !allowed && this.connected) {
         this.#send({ type: "response.cancel", response_id: this.currentResponse.id });
+      }
+      if (this.currentResponse.toolFollowup && allowed) {
+        if (!this.currentResponse.invited && (this.#roomBusy() || this.currentResponse.explicitHold)) {
+          await this.#hold(this.currentResponse);
+        } else await this.#setHand(false);
       }
       return;
     }
@@ -614,6 +857,7 @@ export class RealtimeVoiceRuntime {
         (response.audioTranscripts ??= new Map()).set(key, text || response.audioTranscripts.get(key) || "");
         (response.finalAudioTranscripts ??= new Set()).add(key);
         await this.#checkSpeechGate(response, { final: true });
+        this.#logUnplayedTranscript(response);
         this.#emitAgentUtterance(response);
       }
       if (text && response?.allowed && !response.cancelled) {
@@ -636,15 +880,18 @@ export class RealtimeVoiceRuntime {
       return;
     }
     if (event.type === "response.done") {
+      if (this.activeResponseId === event.response?.id || this.activeResponseId === "unknown-active-response") this.activeResponseId = null;
       const response = this.#responseFor(event);
-      if (!response) return;
+      if (!response) { this.#drainResponseRequests(); this.#drainCaptionResponses(); return; }
       // Only this response's own tool work is discarded; unrelated cancels
       // (ambient VAD turns) must not touch other tools or pending permissions.
       if (["cancelled", "failed"].includes(event.response?.status)) this.#cancel(response);
       await this.#checkSpeechGate(response, { final: true });
       response.done = true;
+      if (response.cancelled && this.heldResponse === response) await this.#dropHeld();
+      this.#logUnplayedTranscript(response);
       this.#emitAgentUtterance(response);
-      this.#continueAfterTools(response);
+      await this.#continueAfterTools(response);
       if (response.decided) {
         if (this.currentResponse === response) this.currentResponse = null;
       } else {
@@ -659,6 +906,8 @@ export class RealtimeVoiceRuntime {
         response.cleanupTimer.unref?.();
       }
       await this.#drainHeld();
+      this.#drainResponseRequests();
+      this.#drainCaptionResponses();
     }
   }
 
@@ -675,7 +924,21 @@ export class RealtimeVoiceRuntime {
   }
 
   #roomBusy() {
-    return this.roomSpeaking || this.now() < this.roomBusyUntil;
+    return this.roomSpeaking || this.pendingCaptions.size > 0 || this.now() < this.roomBusyUntil;
+  }
+
+  #logUnplayedTranscript(response) {
+    if (!response.done || response.audioPlayed || response.unplayedLogged || !response.audioTranscripts?.size) return;
+    response.unplayedLogged = true;
+    this.logger.debug?.(`[voice] transcript-without-audio ${JSON.stringify({
+      responseId: response.id, allowed: response.allowed, decided: response.decided,
+      addressed: response.addressed, cancelled: Boolean(response.cancelled), speechState: response.speechState,
+      generatedAudioBytes: response.generatedAudioBytes, bufferedChunks: response.bufferedAudio.length,
+      gateChunks: response.gateAudio.length, heldResponse: this.heldResponse?.id ?? null,
+      needsInvite: Boolean(response.needsInvite), handRaised: this.handRaised,
+      playingResponse: this.playingResponse?.id ?? null, playbackUntil: this.playbackUntil,
+      activeResponseId: this.activeResponseId, roomSpeaking: this.roomSpeaking,
+    })}`);
   }
 
   #isPlaying() {
@@ -712,6 +975,7 @@ export class RealtimeVoiceRuntime {
   #cancel(response) {
     if (!response || response.cancelled) return;
     response.cancelled = true;
+    response.toolInvalidationReason ??= "response-cancelled";
     for (const controller of response.toolControllers ?? []) controller.abort();
     response.allowed = false;
     response.decided = true;
@@ -720,7 +984,9 @@ export class RealtimeVoiceRuntime {
     this.timers.clearTimeout(response.gateTimer);
     response.pendingCalls = [];
     clearTimeout(response.cleanupTimer);
-    if (!response.done && this.connected) this.#send({ type: "response.cancel", response_id: response.id });
+    if (!response.done && this.connected && response.id && response.id === this.activeResponseId) {
+      this.#send({ type: "response.cancel", response_id: response.id });
+    }
   }
 
   async #setHand(raised) {
@@ -730,6 +996,7 @@ export class RealtimeVoiceRuntime {
   }
 
   async #dropHeld({ keepHand = false } = {}) {
+    this.timers.clearTimeout(this.quietTimer);
     const held = this.heldResponse;
     this.heldResponse = null;
     if (held) {
@@ -740,18 +1007,25 @@ export class RealtimeVoiceRuntime {
   }
 
   async #hold(response, audio) {
+    if (this.heldResponse?.toolFollowup && this.heldResponse !== response && !response.addressed && !response.operator) {
+      this.#cancel(response);
+      return;
+    }
     if (this.heldResponse !== response) {
-      const needsInvite = this.heldResponse?.needsInvite || this.#roomBusy();
+      const needsInvite = response.explicitHold || this.heldResponse?.needsInvite || this.#roomBusy();
       await this.#dropHeld({ keepHand: true });
       this.heldResponse = response;
       response.needsInvite = needsInvite;
-      response.holdTimer = this.timers.setTimeout(() => this.#enqueue(async () => {
-        if (this.heldResponse === response) await this.#dropHeld();
-      }), this.holdTimeoutMs);
-      response.holdTimer?.unref?.();
+      if (!response.toolFollowup) {
+        response.holdTimer = this.timers.setTimeout(() => this.#enqueue(async () => {
+          if (this.heldResponse === response) await this.#dropHeld();
+        }), this.holdTimeoutMs);
+        response.holdTimer?.unref?.();
+      }
     }
-    response.bufferedAudio.push(audio);
+    if (audio) response.bufferedAudio.push(audio);
     if (response.needsInvite) await this.#setHand(true);
+    this.#scheduleQuietRelease();
   }
 
   async #play(response, audio) {
@@ -835,8 +1109,13 @@ export class RealtimeVoiceRuntime {
     }
     if (!response.decided) { response.bufferedAudio.push(audio); return; }
     if (!response.allowed) return;
-    if (!response.operator && (this.heldResponse === response ||
-      (!response.started && (this.heldResponse || this.#roomBusy() || this.#isPlaying())))) {
+    if (this.heldResponse?.toolFollowup && this.heldResponse !== response && !response.addressed && !response.operator) {
+      this.#cancel(response);
+      return;
+    }
+    if (response.addressed && this.heldResponse && this.heldResponse !== response) await this.#dropHeld();
+    if (!response.operator && (!response.addressed || response.toolFollowup) && (this.heldResponse === response ||
+      (!response.started && !response.invited && (this.heldResponse || this.#roomBusy() || this.#isPlaying())))) {
       await this.#hold(response, audio);
       return;
     }
@@ -845,13 +1124,16 @@ export class RealtimeVoiceRuntime {
 
   async #drainHeld() {
     const response = this.heldResponse;
-    if (!response || response.needsInvite || this.#isPlaying()) return;
+    if (response?.cancelled) { await this.#dropHeld(); return; }
+    if (!response || this.#isPlaying()) return;
+    if (response.needsInvite && (!response.toolFollowup || response.explicitHold || this.#roomBusy())) return;
     if (!response.invited && this.#roomBusy()) {
       response.needsInvite = true;
       await this.#setHand(true);
       return;
     }
     this.heldResponse = null;
+    this.timers.clearTimeout(this.quietTimer);
     this.timers.clearTimeout(response.holdTimer);
     await this.#setHand(false);
     const audio = response.bufferedAudio.splice(0);
@@ -866,25 +1148,71 @@ export class RealtimeVoiceRuntime {
     }
   }
 
-  // Global invalidation: only an addressed stop, close, or disconnect.
-  #invalidateToolWork() {
+  #supersedeToolWork(reason) {
+    for (const response of this.responses.values()) {
+      if (response.toolGeneration !== undefined) response.toolInvalidationReason ??= reason;
+      if (response.toolFollowup && !response.started && !response.cancelled) {
+        this.logger.debug?.(`[voice] tool-result invalidated response=${response.id} reason=${reason}`);
+        this.#cancel(response);
+      }
+    }
+    for (const request of [...this.responseRequests, this.responseRequest].filter(Boolean)) {
+      if (request.owner && !request.invalidated) {
+        request.invalidated = true;
+        request.owner.toolInvalidationReason ??= reason;
+        this.logger.debug?.(`[voice] tool-result invalidated response=${request.owner.id ?? "unknown"} reason=${reason}`);
+      }
+    }
     this.toolGeneration += 1;
     for (const controller of this.toolControllers) controller.abort();
     this.toolControllers.clear();
+  }
+
+  // Lifecycle shutdown and addressed stop invalidate all queued speech too.
+  #invalidateToolWork(reason = "session-ended") {
+    this.#supersedeToolWork(reason);
+    this.responseRequests = [];
+    if (this.responseRequest) this.responseRequest.invalidated = true;
+    this.captionResponses = [];
+    this.captionResponseRequested = null;
     this.forceNextResponse = false;
     this.operatorNextResponse = false;
     this.pendingResponsePermission = null;
+    this.pendingResponseAddressed = false;
   }
 
   // A debounced partial is evaluated early for control cues, but the final text
   // is always evaluated too (a partial "Atlas," may finish as "Atlas, stop") and
   // is the only one recorded. An item can grant response permission only once.
-  async #handleInputItem(key, text, { final = false } = {}) {
+  async #handleInputItem(key, text, { final = false, source = "audio", speaker } = {}) {
     const clean = String(text ?? "").trim();
     if (!clean) return;
+    if (this.#isAssistantEcho(clean, speaker)) {
+      if (source === "audio") this.#ignoreAudioEcho(key);
+      return;
+    }
+    let replacesCaption = false;
+    if (source === "audio") {
+      speaker ??= this.#matchCaptionSpeaker(clean);
+      replacesCaption = this.#discardQueuedCaptions(turn =>
+        (speaker === "Meeting" || speaker === turn.speaker) &&
+        sameUtterance(turn.text, clean, [this.agentName, ...this.agentNameAliases], true));
+      if (this.#matchingInputTurn(clean, speaker, "caption")) {
+        // A late server VAD response must not repeat a caption answer.
+        if (this.currentResponse && !this.currentResponse.captionTurn && !this.currentResponse.decided) {
+          this.#cancel(this.currentResponse);
+        } else this.pendingResponsePermission = false;
+        return;
+      }
+      for (const [name, candidate] of this.pendingCaptions) {
+        if (!sameUtterance(candidate.text, clean, [this.agentName, ...this.agentNameAliases], true)) continue;
+        this.timers.clearTimeout(candidate.timer);
+        this.pendingCaptions.delete(name);
+      }
+    }
     let item = this.processedInputItems.get(key);
     if (!item) {
-      item = { text: null, speaker: null, recorded: false, evaluated: false, granted: false };
+      item = { text: null, speaker: speaker ?? null, source, recorded: replacesCaption && final, evaluated: false, granted: false };
       this.processedInputItems.set(key, item);
       for (const oldKey of this.processedInputItems.keys()) {
         if (this.processedInputItems.size <= 256) break;
@@ -897,6 +1225,8 @@ export class RealtimeVoiceRuntime {
     if (!changed && (item.recorded || !final)) return;
     item.text = clean;
     if (!item.speaker || item.speaker === "Meeting") item.speaker = this.#matchCaptionSpeaker(clean);
+    this.recentInputTurns = this.recentInputTurns.filter(turn => turn.key !== key && this.now() - turn.at < 12_000).slice(-127);
+    this.recentInputTurns.push({ key, text: clean, speaker: item.speaker, source, at: this.now() });
     if (final && !item.recorded) {
       item.recorded = true;
       await this.onTranscript?.({ speaker: item.speaker, text: clean, kind: "speech" });
@@ -906,6 +1236,7 @@ export class RealtimeVoiceRuntime {
 
   async #handleInputTranscript(clean, item) {
     this.roomBusyUntil = this.now() + this.roomQuietGraceMs;
+    this.#scheduleQuietRelease();
     const speaker = item.speaker;
     const command = addressedCommandKind(clean, this.agentName, this.agentNameAliases);
     const addressed = utteranceAddressesAgent(clean, this.agentName, this.agentNameAliases);
@@ -915,7 +1246,7 @@ export class RealtimeVoiceRuntime {
     const markControl = () => { item.evaluated = true; item.control = true; };
     if (command === "stop") {
       markControl();
-      this.#invalidateToolWork();
+      this.#invalidateToolWork("addressed-stop");
       this.followupUntil = 0;
       this.followupSpeaker = null;
       this.#suppressControlResponse();
@@ -936,21 +1267,29 @@ export class RealtimeVoiceRuntime {
       if (speaking) await this.onBargeIn?.();
       return;
     }
-    if (this.heldResponse && addressed && dismissed) {
+    const waitingAnswer = this.heldResponse ?? this.#pendingToolRequest()?.owner;
+    if (waitingAnswer && addressed && dismissed) {
+      waitingAnswer.explicitHold = true;
       markControl();
       this.#suppressControlResponse();
       return;
     }
-    if (this.heldResponse && command === "invite") {
+    if (waitingAnswer && command === "invite") {
       markControl();
       this.#suppressControlResponse();
-      this.heldResponse.needsInvite = false;
-      this.heldResponse.invited = true;
+      waitingAnswer.needsInvite = false;
+      waitingAnswer.invited = true;
       await this.#setHand(false);
       await this.#drainHeld();
       return;
     }
     const directlyAddressed = addressed && !dismissed;
+    if (directlyAddressed && !item.granted && !item.control) {
+      this.#supersedeToolWork("new-addressed-request");
+      if (!this.heldResponse) await this.#setHand(false);
+    }
+    item.addressed = directlyAddressed;
+    if (directlyAddressed && item.recorded && this.heldResponse) await this.#dropHeld();
     if (directlyAddressed) {
       this.followupUntil = this.now() + 45_000;
       this.followupSpeaker = speaker;
@@ -969,11 +1308,13 @@ export class RealtimeVoiceRuntime {
     if (item.evaluated && (item.control || item.granted || !allowed)) return;
     item.evaluated = true;
     if (allowed) item.granted = true;
+    if (item.source === "caption") return;
     if (this.currentResponse && !this.currentResponse.decided) {
       const response = this.currentResponse;
       clearTimeout(response.cleanupTimer);
       response.decided = true;
       response.allowed = allowed;
+      response.addressed = directlyAddressed;
       const bufferedAudio = response.bufferedAudio.splice(0);
       if (allowed) {
         for (const audio of bufferedAudio) await this.#receiveAudio(response, audio, { buffered: true });
@@ -987,11 +1328,12 @@ export class RealtimeVoiceRuntime {
       // Providers do not guarantee whether transcription or response.created
       // arrives first, so carry this decision into the next response.
       this.pendingResponsePermission = allowed;
+      this.pendingResponseAddressed = directlyAddressed;
     }
   }
 
   #matchCaptionSpeaker(text) {
-    const now = Date.now();
+    const now = this.now();
     this.captionHints = this.captionHints.filter((hint) => now - hint.at < 12_000);
     let bestIndex = -1;
     let bestScore = 0;
@@ -1033,18 +1375,22 @@ export class RealtimeVoiceRuntime {
     (owner.toolControllers ??= new Set()).add(controller);
     if (owner.parent) (owner.parent.toolControllers ??= new Set()).add(controller);
     void this.#runFunctionCall(event, handler, isSearch, controller.signal).then((output) => {
-      this.#enqueue(() => {
+      this.#enqueue(async () => {
         this.toolControllers.delete(controller);
         owner.toolControllers.delete(controller);
         owner.parent?.toolControllers.delete(controller);
         owner.outstandingCalls -= 1;
-        if (this.#toolWorkStale(owner)) return;
+        this.logger.debug?.(`[voice] tool-result arrived call=${event.call_id} response=${owner.id ?? owner.parent?.id ?? "unknown"}`);
+        if (this.#toolWorkStale(owner)) {
+          this.logger.debug?.(`[voice] tool-result invalidated call=${event.call_id} reason=${owner.toolInvalidationReason ?? "response-cancelled-or-session-ended"}`);
+          return;
+        }
         this.#send({
           type: "conversation.item.create",
           item: { type: "function_call_output", call_id: event.call_id, output: JSON.stringify(output) },
         });
         owner.toolOutputsReady = true;
-        this.#continueAfterTools(owner);
+        await this.#continueAfterTools(owner);
       });
     });
   }
@@ -1056,11 +1402,20 @@ export class RealtimeVoiceRuntime {
 
   // Continue once, after every call of the response has output and the
   // response itself is done (further calls may still be streaming before that).
-  #continueAfterTools(owner) {
-    if (!owner?.toolOutputsReady || owner.outstandingCalls > 0 || !owner.done || this.#toolWorkStale(owner)) return;
+  async #continueAfterTools(owner) {
+    if (!owner?.toolOutputsReady || this.#toolWorkStale(owner)) return;
+    if (owner.outstandingCalls > 0 || !owner.done) {
+      this.logger.debug?.(`[voice] tool-result decision=wait response=${owner.id ?? "unknown"} reason=${owner.outstandingCalls > 0 ? "parallel-tools-pending" : "generation-pending"}`);
+      return;
+    }
     owner.toolOutputsReady = false;
-    this.forceNextResponse = true;
-    this.#send({ type: "response.create" });
+    this.logger.debug?.(`[voice] tool-result decision=${this.#roomBusy() ? "hold+hand" : "speak-now"} response=${owner.id ?? owner.parent?.id ?? "unknown"}`);
+    this.#requestResponse({ type: "response.create", response: { instructions:
+      `${this.instructions ?? ""}\n\nReport the completed tool result for the user's pending request aloud now, in the user's language. The request remains addressed to you even after a long lookup or background conversation. Give the useful answer (or explain the tool failure); do not wait for another user utterance and do not use stay_silent. Do not repeat completed tool actions.` } }, {
+      forced: true, addressed: (owner.parent ?? owner).addressed, owner,
+    });
+    if (this.#roomBusy()) await this.#setHand(true);
+    this.#scheduleQuietRelease();
   }
 
   async #runFunctionCall(event, handler, isSearch, signal) {
@@ -1082,6 +1437,12 @@ export class RealtimeVoiceRuntime {
   }
 
   #send(message, { beforeReady = false } = {}) {
+    if (message.type === "response.cancel") {
+      if (!message.response_id || message.response_id !== this.activeResponseId) return;
+      const response = this.responses.get(message.response_id);
+      if (response?.cancelSent) return;
+      if (response) response.cancelSent = true;
+    }
     const socketOpen = this.socket?.readyState === OPEN;
     if (!socketOpen || (!beforeReady && !this.sessionReady)) {
       throw new Error(`${this.provider.id} realtime is not connected`);

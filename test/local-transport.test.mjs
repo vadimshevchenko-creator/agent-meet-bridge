@@ -14,6 +14,59 @@ test("chat labels match EN RU UK with shortcuts and reject unrelated controls", 
   for (const label of ["Close chat", "Chat settings", "Don't send", ""]) assert.equal(handControls.chatControlKindFromLabel(label), null);
 });
 
+test("chat opener labels tolerate localized variants, glyphs, and shortcut hints", () => {
+  for (const label of [
+    "chat", "Chat with everyone", "Open chat", "Show chat", "In-call messages", "Messages",
+    "Чат", "Чат з усіма", "Чат з усіма учасниками", "Чат для всіх", "Відкрити чат",
+    "Повідомлення", "Повідомлення під час дзвінка", "Чат со всеми", "Чат со всеми участниками",
+    "Чат для всех", "Открыть чат", "Сообщения", "Сообщения в чате",
+    "chat_bubbleЧат з усіма", "Chat with everyone (Ctrl + Alt + C)",
+    "forum  Відкрити   чат comment", "chatOpen chat", "chat Chat with everyone chat",
+  ]) assert.equal(handControls.chatControlKindFromLabel(label), "open", label);
+  // Settings/history labels are not openers even though they contain a chat word.
+  for (const label of ["Captions", "Субтитри", "Close chat", "Закрити чат", "Закрыть чат",
+    "Raise hand", "Підняти руку", "Chat history settings", "Chat settings", "chat_bubbleClose chat",
+  ]) assert.equal(handControls.chatControlKindFromLabel(label), null, label);
+});
+
+test("chat normalization preserves semantic chat words and removes only edge glyphs", () => {
+  assert.equal(typeof handControls.normalizeChatControlLabel, "function");
+  for (const [label, expected] of [
+    ["  Chat   with everyone (Ctrl + Alt + C)  ", "Chat with everyone"],
+    ["chat_bubbleЧат з усіма", "Чат з усіма"],
+    ["forum Відкрити чат comment", "Відкрити чат"],
+    ["chatOpen chat", "Open chat"], ["Close chat", "Close chat"], [null, ""],
+  ]) assert.equal(handControls.normalizeChatControlLabel(label), expected);
+});
+
+test("chat composers recognize explicit localized message labels", () => {
+  assert.equal(typeof handControls.isChatComposerLabel, "function");
+  for (const label of ["Send a message to everyone", "Send a message", "Надіслати повідомлення всім",
+    "Надіслати повідомлення", "Отправить сообщение всем", "Отправить сообщение", "Повідомлення", "Сообщение",
+  ]) assert.equal(handControls.isChatComposerLabel(label), true, label);
+  for (const label of ["Captions", "Chat history settings", "Meeting notes", "Close chat"])
+    assert.equal(handControls.isChatComposerLabel(label), false, label);
+});
+
+test("chat shortcuts select macOS and Windows/Linux modifier keys", () => {
+  assert.equal(typeof handControls.meetChatShortcut, "function");
+  assert.equal(handControls.meetChatShortcut("darwin"), "Meta+Control+c");
+  for (const platform of ["linux", "win32"]) assert.equal(handControls.meetChatShortcut(platform), "Control+Alt+c");
+});
+
+test("chat diagnostic labels use only bounded, distinct control attributes", () => {
+  assert.equal(typeof handControls.sanitizeChatDiagnosticLabels, "function");
+  const labels = handControls.sanitizeChatDiagnosticLabels([
+    { ariaLabel: "  Open\n chat\u0000 ", tooltip: "ignored" },
+    { ariaLabel: "Open chat" }, { tooltip: "More options", title: "ignored" },
+    { title: "x".repeat(60) }, { text: "PRIVATE CHAT OR CAPTION CONTENT" },
+    ...Array.from({ length: 50 }, (_, index) => ({ ariaLabel: `Button ${index}` })),
+  ]);
+  assert.equal(labels.length, 40);
+  assert.deepEqual(labels.slice(0, 3), ["Open chat", "More options", "x".repeat(40)]);
+  assert.equal(labels.some(label => /PRIVATE|ignored|[\n\u0000]/u.test(label)), false);
+});
+
 test("chat splitting preserves content and prefers sentences then words", () => {
   assert.equal(typeof handControls.splitChatMessage, "function");
   assert.deepEqual(handControls.splitChatMessage("First sentence. Second sentence. Third.", 30), ["First sentence.", "Second sentence. Third."]);
@@ -28,12 +81,12 @@ function chatPage({ disabled = false, closed = false, enterFails = false, unlabe
   let draft = "";
   const sent = [];
   const input = {
-    isVisible: async () => opened, evaluate: async () => [unlabelled ? "" : "Надіслати повідомлення"],
+    isVisible: async () => opened, evaluate: async () => ({ tagName: "TEXTAREA", labels: [unlabelled ? "" : "Надіслати повідомлення"], panelHeadings: ["Чат під час зустрічі"] }),
     isEnabled: async () => !disabled, isEditable: async () => !disabled,
     fill: async text => { draft = text; await onFill?.(); await new Promise(resolve => setImmediate(resolve)); },
     press: async () => { if (enterFails) throw new Error("disconnected"); sent.push(draft); await onPost?.(); },
   };
-  const opener = { isVisible: async () => true, evaluate: async () => ["Чат з усіма (Ctrl + Alt + c)"], isEnabled: async () => true,
+  const opener = { isVisible: async () => true, evaluate: async () => ({ tagName: "BUTTON", labels: ["Чат з усіма (Ctrl + Alt + c)"] }), isEnabled: async () => true,
     getAttribute: async () => String(opened), click: async () => { opened = !opened; } };
   const list = values => ({ count: async () => values.length, nth: i => values[i], filter: () => ({ locator: () => list(unlabelled && opened ? [input] : []) }) });
   return { sent, isClosed: () => closed, getByText: regex => list(regex.test(notice) ? [{}] : []), waitForTimeout: async () => {},
@@ -70,7 +123,7 @@ test("chat rechecks host restrictions and logs each availability transition once
   assert.equal(await transport.sendChatMessage("still enabled"), true);
   transport.page = chatPage({ disabled: true });
   assert.equal(await transport.sendChatMessage("blocked again"), false);
-  assert.equal(logs.length, 3);
+  assert.equal(logs.filter(line => !line.startsWith("[meet] chat diagnostics:")).length, 3);
 });
 
 test("aborted chat is dropped on dequeue and uncancelled mirror still posts", async () => {
@@ -120,7 +173,8 @@ test("host-disabled chat logs once; ordinary send failures return false and reco
   transport.page = chatPage({ disabled: true });
   assert.equal(await transport.sendChatMessage("hello"), false);
   assert.equal(await transport.sendChatMessage("again"), false);
-  assert.equal(logs.length, 1); assert.match(logs[0], /chat send failed: chat disabled by host/);
+  assert.equal(logs.filter(line => line.includes("chat disabled by host:")).length, 1);
+  assert.match(logs[0], /Allow participants to send messages/);
   const retry = new handControls.BrowserMeetTransport({ profileDir: ".", logger: { warn: text => logs.push(text) } });
   retry.page = chatPage({ enterFails: true });
   assert.equal(await retry.sendChatMessage("hello"), false);
@@ -128,9 +182,9 @@ test("host-disabled chat logs once; ordinary send failures return false and reco
   retry.page = chatPage({ closed: true }); assert.equal(await retry.sendChatMessage("closed"), false);
 });
 
-test("chat disabled in an already open panel does not toggle the user's panel closed", async () => {
+test("missing composer in an already open panel does not toggle the user's panel closed", async () => {
   let clicks = 0;
-  const opener = { isVisible: async () => true, evaluate: async () => ["Chat with everyone"], isEnabled: async () => true,
+  const opener = { isVisible: async () => true, evaluate: async () => ({ tagName: "BUTTON", labels: ["Chat with everyone"] }), isEnabled: async () => true,
     getAttribute: async name => name === "aria-expanded" ? "true" : null, click: async () => { clicks += 1; } };
   const empty = { count: async () => 0, filter: () => ({ locator: () => empty }) };
   const transport = new handControls.BrowserMeetTransport({ profileDir: ".", logger: { warn() {} } });
@@ -262,9 +316,11 @@ test("bot media elements are locally silenced to prevent same-machine feedback",
 
 test("remote WebRTC tracks are mixed into the realtime PCM input bridge", async () => {
   const source = await readFile(new URL("../src/browser-meet-transport.mjs", import.meta.url), "utf8");
-  assert.match(source, /createMediaStreamSource\(new MediaStream\(\[track\]\)\)/);
+  assert.match(source, /const stream = new MediaStream\(\[track\]\)/);
+  assert.match(source, /decoder\.srcObject = stream/);
+  assert.match(source, /createMediaStreamSource\(stream\)/);
   assert.match(source, /__meetingAgentAudioIn/);
-  assert.match(source, /FRAME_SAMPLES = 4800/);
+  // Exact 100 ms framing and nonzero PCM are exercised by meet-audio.test.mjs.
 });
 
 test("meeting population detection recognizes only-participant and ended states", () => {

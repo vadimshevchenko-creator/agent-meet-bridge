@@ -85,6 +85,25 @@ try {
   console.log(`✓ Remote WebRTC audio capture: ${result.bytes} bytes, RMS ${Math.round(result.rms)}`);
   console.log("✓ Local bot playback is silenced without muting WebRTC capture");
   console.log("✓ Synthetic microphone is present and physical camera acquisition is blocked");
+  const graphPage = await context.newPage();
+  await graphPage.goto(`http://127.0.0.1:${address.port}`);
+  await graphPage.evaluate(async () => {
+    // No RTCPeerConnection or media element: imitate a page-owned worklet graph.
+    const audio = new AudioContext({ sampleRate: 44100 });
+    const oscillator = audio.createOscillator();
+    const gain = audio.createGain();
+    gain.gain.value = 0.1;
+    oscillator.connect(gain).connect(audio.destination);
+    oscillator.start();
+    await audio.resume();
+    window.graphCheck = { audio, oscillator, gain };
+  });
+  await graphPage.waitForFunction(() => window.__meetingAgentAudioDiagnostics?.().audibleFrames > 0, null, { timeout: 5000 });
+  const graph = await graphPage.evaluate(() => window.__meetingAgentAudioDiagnostics());
+  if (graph.tracks.length || graph.sampleRate !== 48000 || !graph.sources.some(source => source.kind === "destination-tap" && source.peak > 256)) {
+    throw new Error(`Graph-only capture failed: ${JSON.stringify(graph)}`);
+  }
+  console.log(`✓ Page AudioContext destination captured without remote tracks: 44.1 → 48 kHz, peak ${graph.peak}`);
 } finally {
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));
