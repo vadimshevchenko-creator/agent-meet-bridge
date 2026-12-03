@@ -28,3 +28,6 @@ node_modules/
 .claude/timing-closeouts.md
 .claude/wip-*.md
 .claude/review-findings.md
+
+# Local presentation
+/presentation/
